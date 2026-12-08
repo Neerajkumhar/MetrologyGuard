@@ -1,0 +1,708 @@
+from datetime import datetime, timezone
+import json
+from typing import Optional
+from uuid import uuid4
+
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile, status
+from pydantic import BaseModel
+from sqlmodel import Session, select
+
+from app.auth import ensure_owner_or_admin, get_current_user
+from app.db import get_session
+from app.exports.csv_export import generate_csv_export
+from app.exports.docx_report import generate_docx_report
+from app.exports.pdf_report import generate_pdf_report
+from app.models import DeclarationResult, Inspection, InspectionImage, RuleConfig, SystemSettings, User
+from app.ocr.engine import get_ocr_manager
+from app.ocr.types import OCRBox
+from app.rules.evaluator import PanelInput, evaluate_inspection
+from app.rules.keywords import schedule_ii_min_font_mm
+from app.rules.scoring import recompute_from_declarations
+from app.scraper.url_inspector import inspect_product_url
+from app.storage import get_storage
+from app.vision.preprocess import draw_annotated_image, preprocess_image
+
+router = APIRouter(prefix="/api/inspections", tags=["inspections"])
+
+
+class ScanUrlRequest(BaseModel):
+    url: str
+    product_name: Optional[str] = None
+    brand: Optional[str] = None
+    category: str = "FMCG / Packaged Food"
+    language_override: Optional[str] = None
+
+
+class DeclarationOverrideItem(BaseModel):
+    rule_code: str
+    status: Optional[str] = None  # pass | warning | fail
+    severity: Optional[str] = None  # pass | warning | critical
+    verified_value: Optional[str] = None
+
+
+class VerifyInspectionRequest(BaseModel):
+    product_name: Optional[str] = None
+    brand: Optional[str] = None
+    category: Optional[str] = None
+    package_width_cm: Optional[float] = None
+    package_height_cm: Optional[float] = None
+    inspector_notes: Optional[str] = None
+    overrides: list[DeclarationOverrideItem] = []
+
+
+def _parse_crop_box(raw: Optional[str]) -> tuple[int, int, int, int] | None:
+    if not raw:
+        return None
+    try:
+        vals = json.loads(raw)
+        if isinstance(vals, list) and len(vals) == 4:
+            return tuple(int(v) for v in vals)  # type: ignore[return-value]
+    except Exception:
+        pass
+    return None
+
+
+def _serialize_inspection(session: Session, insp: Inspection) -> dict:
+    storage = get_storage()
+    images = session.exec(select(InspectionImage).where(InspectionImage.inspection_id == insp.id).order_by(InspectionImage.id)).all()
+    results = session.exec(select(DeclarationResult).where(DeclarationResult.inspection_id == insp.id).order_by(DeclarationResult.rule_code)).all()
+    inspector = session.get(User, insp.inspector_id)
+
+    img_payloads = []
+    for img in images:
+        try:
+            langs = json.loads(img.detected_languages_json or "[]")
+        except Exception:
+            langs = []
+        try:
+            raw_boxes = json.loads(img.ocr_raw_json or "[]")
+        except Exception:
+            raw_boxes = []
+        img_payloads.append(
+            {
+                "id": img.id,
+                "panel_type": img.panel_type,
+                "file_url": storage.public_url(img.file_path),
+                "annotated_url": storage.public_url(img.annotated_path) if img.annotated_path else None,
+                "detected_languages": langs,
+                "pdp_pixel_height": img.pdp_pixel_height,
+                "image_width": img.image_width,
+                "image_height": img.image_height,
+                "blur_score": img.blur_score,
+                "contrast_score": img.contrast_score,
+                "ocr_boxes": raw_boxes,
+            }
+        )
+
+    res_payloads = []
+    for r in results:
+        try:
+            bbox = json.loads(r.bbox_json) if r.bbox_json else None
+        except Exception:
+            bbox = None
+        res_payloads.append(
+            {
+                "id": r.id,
+                "rule_code": r.rule_code,
+                "rule_name": r.rule_name,
+                "status": r.status,
+                "severity": r.severity,
+                "extracted_value": r.extracted_value,
+                "verified_value": r.verified_value,
+                "source_panel": r.source_panel,
+                "bbox": bbox,
+                "estimated_font_mm": r.estimated_font_mm,
+                "relative_font_pct": r.relative_font_pct,
+                "message": r.message,
+                "is_manually_overridden": r.is_manually_overridden,
+            }
+        )
+
+    return {
+        "id": insp.id,
+        "reference_code": insp.reference_code,
+        "inspector_id": insp.inspector_id,
+        "inspector_name": inspector.name if inspector else "System",
+        "source_type": insp.source_type,
+        "source_url": insp.source_url,
+        "fetch_status": insp.fetch_status,
+        "product_name": insp.product_name,
+        "brand": insp.brand,
+        "category": insp.category,
+        "package_width_cm": insp.package_width_cm,
+        "package_height_cm": insp.package_height_cm,
+        "compliance_score": insp.compliance_score,
+        "status": insp.status,
+        "inspector_notes": insp.inspector_notes,
+        "created_at": insp.created_at.isoformat(),
+        "updated_at": insp.updated_at.isoformat(),
+        "images": img_payloads,
+        "results": res_payloads,
+    }
+
+
+def _run_pipeline_and_persist(
+    session: Session,
+    current_user: User,
+    source_type: str,
+    image_items: list[tuple[str, str, bytes, bool]],  # (filename, panel_type, bytes, is_web_thumbnail)
+    listing_fields: dict[str, str] | None,
+    product_name: Optional[str],
+    brand: Optional[str],
+    category: str,
+    source_url: Optional[str] = None,
+    fetch_status: Optional[str] = None,
+    package_width_cm: Optional[float] = None,
+    package_height_cm: Optional[float] = None,
+    crop_box: tuple[int, int, int, int] | None = None,
+    language_override: Optional[str] = None,
+    inspector_notes: Optional[str] = None,
+) -> Inspection:
+    storage = get_storage()
+    ocr_mgr = get_ocr_manager()
+    rule_configs = session.exec(select(RuleConfig)).all()
+    settings_row = session.exec(select(SystemSettings)).first() or SystemSettings()
+
+    ref_code = f"CL-{datetime.now(timezone.utc).strftime('%Y%m%d')}-{uuid4().hex[:6].upper()}"
+    preprocessed_records: list[tuple[str, str, bytes, bool, object, object]] = []
+    panel_inputs: list[PanelInput] = []
+
+    for idx, (fname, panel_type, raw_bytes, is_thumb) in enumerate(image_items):
+        if panel_type == "evidence":
+            preprocessed_records.append((fname, panel_type, raw_bytes, is_thumb, None, None))
+            continue
+        try:
+            prep = preprocess_image(raw_bytes, crop_box=crop_box if idx == 0 else None)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid image '{fname}': {exc}")
+
+        ocr_res = ocr_mgr.extract(prep.enhanced_bgr, language_override=language_override)
+        thumb_flag = is_thumb or (source_type == "url" and max(prep.width, prep.height) < 500)
+        panel_inputs.append(
+            PanelInput(
+                panel_type=panel_type,
+                image_width=prep.width,
+                image_height=prep.height,
+                pdp_pixel_height=prep.pdp_pixel_height,
+                blur_score=prep.blur_score,
+                contrast_score=prep.contrast_score,
+                ocr_boxes=ocr_res.boxes,
+                is_web_thumbnail=thumb_flag,
+            )
+        )
+        preprocessed_records.append((fname, panel_type, raw_bytes, thumb_flag, prep, ocr_res))
+
+    summary = evaluate_inspection(
+        panels=panel_inputs,
+        listing_fields=listing_fields,
+        product_name=product_name,
+        package_width_cm=package_width_cm,
+        package_height_cm=package_height_cm,
+        rule_configs=rule_configs,
+        settings=settings_row,
+    )
+
+    insp = Inspection(
+        reference_code=ref_code,
+        inspector_id=current_user.id,
+        source_type=source_type,
+        source_url=source_url,
+        fetch_status=fetch_status,
+        product_name=(product_name or "Scanned Packaged Commodity").strip(),
+        brand=brand.strip() if brand else None,
+        category=category or "FMCG / Packaged Food",
+        package_width_cm=package_width_cm,
+        package_height_cm=package_height_cm,
+        compliance_score=summary.compliance_score,
+        status=summary.overall_status,
+        inspector_notes=inspector_notes,
+    )
+    session.add(insp)
+    session.commit()
+    session.refresh(insp)
+
+    for idx, (fname, panel_type, raw_bytes, _is_thumb, prep, ocr_res) in enumerate(preprocessed_records):
+        safe_name = f"{idx}_{uuid4().hex[:8]}.png"
+        orig_key = storage.save_bytes(f"inspections/{insp.id}/{safe_name}", raw_bytes, "image/png")
+
+        if prep is None or ocr_res is None:
+            session.add(
+                InspectionImage(
+                    inspection_id=insp.id,
+                    panel_type="evidence",
+                    file_path=orig_key,
+                )
+            )
+            continue
+
+        ann_boxes = [
+            {
+                "bbox": list(r.bbox),
+                "label": f"{r.rule_code}",
+                "severity": r.severity,
+            }
+            for r in summary.results
+            if r.bbox and r.source_panel == panel_type
+        ]
+        # Fallback: also draw raw OCR boxes if rule boxes didn't map directly to this panel
+        if not ann_boxes and ocr_res.boxes:
+            ann_boxes = [
+                {"bbox": list(b.bbox), "label": b.text[:24], "severity": "pass"}
+                for b in ocr_res.boxes[:12]
+            ]
+
+        ann_bytes = draw_annotated_image(raw_bytes, ann_boxes)
+        ann_key = storage.save_bytes(f"inspections/{insp.id}/ann_{safe_name}", ann_bytes, "image/png")
+        raw_json = json.dumps(
+            [{"text": b.text, "bbox": list(b.bbox), "confidence": b.confidence, "script": b.script} for b in ocr_res.boxes]
+        )
+
+        session.add(
+            InspectionImage(
+                inspection_id=insp.id,
+                panel_type=panel_type,
+                file_path=orig_key,
+                annotated_path=ann_key,
+                detected_languages_json=json.dumps(ocr_res.detected_languages),
+                pdp_pixel_height=prep.pdp_pixel_height,
+                image_width=prep.width,
+                image_height=prep.height,
+                blur_score=prep.blur_score,
+                contrast_score=prep.contrast_score,
+                ocr_raw_json=raw_json,
+            )
+        )
+
+    for r in summary.results:
+        session.add(
+            DeclarationResult(
+                inspection_id=insp.id,
+                rule_code=r.rule_code,
+                rule_name=r.rule_name,
+                status=r.status,
+                severity=r.severity,
+                extracted_value=r.extracted_value,
+                source_panel=r.source_panel,
+                bbox_json=json.dumps(list(r.bbox)) if r.bbox else None,
+                estimated_font_mm=r.estimated_font_mm,
+                relative_font_pct=r.relative_font_pct,
+                message=r.message,
+            )
+        )
+
+    session.commit()
+    session.refresh(insp)
+    return insp
+
+
+@router.post("/scan-images", status_code=status.HTTP_201_CREATED)
+async def scan_images(
+    files: list[UploadFile] = File(...),
+    panel_types: str = Form("pdp"),
+    product_name: Optional[str] = Form(None),
+    brand: Optional[str] = Form(None),
+    category: str = Form("FMCG / Packaged Food"),
+    package_width_cm: Optional[float] = Form(None),
+    package_height_cm: Optional[float] = Form(None),
+    crop_box: Optional[str] = Form(None),
+    language_override: Optional[str] = Form(None),
+    inspector_notes: Optional[str] = Form(None),
+    current_user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+):
+    if not files:
+        raise HTTPException(status_code=400, detail="At least one image file is required")
+
+    panels_parsed = [p.strip().lower() for p in panel_types.split(",") if p.strip()]
+    items: list[tuple[str, str, bytes, bool]] = []
+    for idx, f in enumerate(files):
+        raw = await f.read()
+        ptype = panels_parsed[idx] if idx < len(panels_parsed) else ("pdp" if idx == 0 else "back")
+        if ptype not in {"pdp", "back", "side", "screenshot", "evidence"}:
+            ptype = "pdp"
+        items.append((f.filename or f"upload_{idx}.png", ptype, raw, False))
+
+    insp = _run_pipeline_and_persist(
+        session=session,
+        current_user=current_user,
+        source_type="image",
+        image_items=items,
+        listing_fields=None,
+        product_name=product_name,
+        brand=brand,
+        category=category,
+        package_width_cm=package_width_cm,
+        package_height_cm=package_height_cm,
+        crop_box=_parse_crop_box(crop_box),
+        language_override=language_override,
+        inspector_notes=inspector_notes,
+    )
+    return _serialize_inspection(session, insp)
+
+
+@router.post("/scan-url")
+def scan_url(
+    payload: ScanUrlRequest,
+    current_user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+):
+    scraped = inspect_product_url(payload.url)
+    if scraped.fetch_status != "ok":
+        return {
+            "fetch_status": scraped.fetch_status,
+            "reason": scraped.reason,
+            "url": scraped.url,
+        }
+
+    image_items: list[tuple[str, str, bytes, bool]] = []
+    for idx, (fname, data) in enumerate(scraped.downloaded_images):
+        ptype = "pdp" if idx == 0 else "back"
+        image_items.append((fname, ptype, data, False))
+
+    try:
+        insp = _run_pipeline_and_persist(
+            session=session,
+            current_user=current_user,
+            source_type="url",
+            image_items=image_items,
+            listing_fields=scraped.listing_fields,
+            product_name=payload.product_name or scraped.product_name,
+            brand=payload.brand or scraped.brand,
+            category=payload.category,
+            source_url=scraped.url,
+            fetch_status="ok",
+            language_override=payload.language_override,
+        )
+    except HTTPException:
+        # Fallback gracefully if a scraped image URL returned non-image bytes
+        insp = _run_pipeline_and_persist(
+            session=session,
+            current_user=current_user,
+            source_type="url",
+            image_items=[],
+            listing_fields=scraped.listing_fields,
+            product_name=payload.product_name or scraped.product_name,
+            brand=payload.brand or scraped.brand,
+            category=payload.category,
+            source_url=scraped.url,
+            fetch_status="ok",
+            language_override=payload.language_override,
+        )
+
+    data = _serialize_inspection(session, insp)
+    data["fetch_status"] = "ok"
+    return data
+
+
+@router.post("/scan-hybrid", status_code=status.HTTP_201_CREATED)
+async def scan_hybrid(
+    files: list[UploadFile] = File(default=[]),
+    source_url: str = Form(""),
+    pasted_text: str = Form(""),
+    product_name: Optional[str] = Form(None),
+    brand: Optional[str] = Form(None),
+    category: str = Form("FMCG / Packaged Food"),
+    language_override: Optional[str] = Form(None),
+    inspector_notes: Optional[str] = Form(None),
+    current_user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+):
+    if not files and not pasted_text.strip():
+        raise HTTPException(status_code=400, detail="Provide at least one screenshot or pasted listing text")
+
+    items: list[tuple[str, str, bytes, bool]] = []
+    for idx, f in enumerate(files):
+        raw = await f.read()
+        if raw:
+            items.append((f.filename or f"screen_{idx}.png", "pdp" if idx == 0 else "screenshot", raw, False))
+
+    listing_fields: dict[str, str] = {}
+    for idx, line in enumerate(pasted_text.splitlines()):
+        clean = line.strip()
+        if clean:
+            listing_fields[f"line_{idx + 1}"] = clean
+
+    insp = _run_pipeline_and_persist(
+        session=session,
+        current_user=current_user,
+        source_type="hybrid",
+        image_items=items,
+        listing_fields=listing_fields or None,
+        product_name=product_name,
+        brand=brand,
+        category=category,
+        source_url=source_url or None,
+        fetch_status="blocked",
+        language_override=language_override,
+        inspector_notes=inspector_notes,
+    )
+    return _serialize_inspection(session, insp)
+
+
+@router.post("/{inspection_id}/evidence")
+async def attach_evidence(
+    inspection_id: int,
+    files: list[UploadFile] = File(...),
+    current_user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+):
+    insp = session.get(Inspection, inspection_id)
+    if not insp:
+        raise HTTPException(status_code=404, detail="Inspection not found")
+    ensure_owner_or_admin(current_user, insp.inspector_id)
+
+    storage = get_storage()
+    for idx, f in enumerate(files):
+        raw = await f.read()
+        try:
+            preprocess_image(raw)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid evidence image: {exc}")
+        key = storage.save_bytes(f"inspections/{insp.id}/ev_{idx}_{uuid4().hex[:8]}.png", raw, "image/png")
+        session.add(InspectionImage(inspection_id=insp.id, panel_type="evidence", file_path=key))
+
+    insp.updated_at = datetime.now(timezone.utc)
+    session.add(insp)
+    session.commit()
+    return _serialize_inspection(session, insp)
+
+
+@router.patch("/{inspection_id}/verify")
+def verify_inspection(
+    inspection_id: int,
+    payload: VerifyInspectionRequest,
+    current_user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+):
+    insp = session.get(Inspection, inspection_id)
+    if not insp:
+        raise HTTPException(status_code=404, detail="Inspection not found")
+    ensure_owner_or_admin(current_user, insp.inspector_id)
+
+    if payload.product_name is not None:
+        insp.product_name = payload.product_name.strip()
+    if payload.brand is not None:
+        insp.brand = payload.brand.strip()
+    if payload.category is not None:
+        insp.category = payload.category.strip()
+    if payload.package_width_cm is not None:
+        insp.package_width_cm = payload.package_width_cm
+    if payload.package_height_cm is not None:
+        insp.package_height_cm = payload.package_height_cm
+    if payload.inspector_notes is not None:
+        insp.inspector_notes = payload.inspector_notes
+
+    results = session.exec(select(DeclarationResult).where(DeclarationResult.inspection_id == insp.id)).all()
+    res_map = {r.rule_code: r for r in results}
+
+    for ov in payload.overrides:
+        row = res_map.get(ov.rule_code)
+        if not row:
+            continue
+        if ov.status is not None:
+            row.status = ov.status
+        if ov.severity is not None:
+            row.severity = ov.severity
+        if ov.verified_value is not None:
+            row.verified_value = ov.verified_value
+        row.is_manually_overridden = True
+        session.add(row)
+
+    # Re-evaluate calibrated mm height for R-07 if dimensions were entered and R-07 wasn't manually overridden
+    r07 = res_map.get("R-07")
+    if (
+        r07
+        and not any(o.rule_code == "R-07" for o in payload.overrides)
+        and insp.package_width_cm
+        and insp.package_height_cm
+        and r07.relative_font_pct
+    ):
+        mm_est = round((r07.relative_font_pct / 100.0) * (insp.package_height_cm * 10.0), 2)
+        req_mm = schedule_ii_min_font_mm(insp.package_width_cm * insp.package_height_cm)
+        r07.estimated_font_mm = mm_est
+        if mm_est < req_mm:
+            r07.status = "fail"
+            r07.severity = "critical"
+            r07.message = f"Calibrated height ({mm_est} mm) is below Schedule II minimum ({req_mm} mm)."
+        else:
+            r07.status = "pass"
+            r07.severity = "pass"
+            r07.message = f"Calibrated height ({mm_est} mm >= {req_mm} mm) passes."
+        session.add(r07)
+
+    images = session.exec(select(InspectionImage).where(InspectionImage.inspection_id == insp.id)).all()
+    confs = []
+    for img in images:
+        try:
+            for item in json.loads(img.ocr_raw_json or "[]"):
+                confs.append(float(item.get("confidence", 0.0)))
+        except Exception:
+            pass
+    avg_conf = (sum(confs) / len(confs)) if confs else 0.90
+
+    rule_configs = session.exec(select(RuleConfig)).all()
+    settings_row = session.exec(select(SystemSettings)).first() or SystemSettings()
+    score, overall_status = recompute_from_declarations(results, rule_configs, avg_conf, settings_row)
+
+    insp.compliance_score = score
+    insp.status = overall_status
+    insp.updated_at = datetime.now(timezone.utc)
+    session.add(insp)
+    session.commit()
+    return _serialize_inspection(session, insp)
+
+
+def _filter_inspections(
+    session: Session,
+    current_user: User,
+    q: Optional[str] = None,
+    status_filter: Optional[str] = None,
+    source_type: Optional[str] = None,
+    rule_code: Optional[str] = None,
+    language: Optional[str] = None,
+    mine_only: bool = False,
+) -> list[Inspection]:
+    stmt = select(Inspection).order_by(Inspection.created_at.desc())
+    if mine_only:
+        stmt = stmt.where(Inspection.inspector_id == current_user.id)
+    if status_filter:
+        stmt = stmt.where(Inspection.status == status_filter)
+    if source_type:
+        stmt = stmt.where(Inspection.source_type == source_type)
+
+    rows = session.exec(stmt).all()
+    filtered: list[Inspection] = []
+    q_lower = q.strip().lower() if q else None
+
+    for insp in rows:
+        if q_lower:
+            hay = f"{insp.reference_code} {insp.product_name} {insp.brand or ''} {insp.category}".lower()
+            if q_lower not in hay:
+                continue
+        if rule_code:
+            has_fail = session.exec(
+                select(DeclarationResult).where(
+                    DeclarationResult.inspection_id == insp.id,
+                    DeclarationResult.rule_code == rule_code,
+                    DeclarationResult.severity != "pass",
+                )
+            ).first()
+            if not has_fail:
+                continue
+        if language:
+            imgs = session.exec(select(InspectionImage).where(InspectionImage.inspection_id == insp.id)).all()
+            langs_str = " ".join(img.detected_languages_json for img in imgs).lower()
+            if language.lower() not in langs_str:
+                continue
+        filtered.append(insp)
+    return filtered
+
+
+@router.get("/export/csv")
+def export_csv(
+    q: Optional[str] = Query(None),
+    status_filter: Optional[str] = Query(None, alias="status"),
+    source_type: Optional[str] = Query(None),
+    rule_code: Optional[str] = Query(None),
+    language: Optional[str] = Query(None),
+    mine_only: bool = Query(False),
+    current_user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+):
+    rows = _filter_inspections(session, current_user, q, status_filter, source_type, rule_code, language, mine_only)
+    bundle = []
+    for insp in rows:
+        res = session.exec(select(DeclarationResult).where(DeclarationResult.inspection_id == insp.id)).all()
+        user = session.get(User, insp.inspector_id)
+        bundle.append((insp, res, user))
+
+    csv_bytes = generate_csv_export(bundle)
+    return Response(
+        content=csv_bytes,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="complilens-inspections.csv"'},
+    )
+
+
+@router.get("")
+def list_inspections(
+    q: Optional[str] = Query(None),
+    status_filter: Optional[str] = Query(None, alias="status"),
+    source_type: Optional[str] = Query(None),
+    rule_code: Optional[str] = Query(None),
+    language: Optional[str] = Query(None),
+    mine_only: bool = Query(False),
+    page: int = Query(1, ge=1),
+    limit: int = Query(20, ge=1, le=100),
+    current_user: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+):
+    matched = _filter_inspections(session, current_user, q, status_filter, source_type, rule_code, language, mine_only)
+    total = len(matched)
+    start = (page - 1) * limit
+    page_rows = matched[start : start + limit]
+    items = []
+    for insp in page_rows:
+        user = session.get(User, insp.inspector_id)
+        items.append(
+            {
+                "id": insp.id,
+                "reference_code": insp.reference_code,
+                "inspector_id": insp.inspector_id,
+                "inspector_name": user.name if user else "System",
+                "source_type": insp.source_type,
+                "product_name": insp.product_name,
+                "brand": insp.brand,
+                "category": insp.category,
+                "compliance_score": insp.compliance_score,
+                "status": insp.status,
+                "created_at": insp.created_at.isoformat(),
+            }
+        )
+    return {"total": total, "page": page, "limit": limit, "items": items}
+
+
+@router.get("/{inspection_id}")
+def get_inspection_detail(
+    inspection_id: int,
+    _: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+):
+    insp = session.get(Inspection, inspection_id)
+    if not insp:
+        raise HTTPException(status_code=404, detail="Inspection not found")
+    return _serialize_inspection(session, insp)
+
+
+@router.get("/{inspection_id}/export")
+def export_single_inspection(
+    inspection_id: int,
+    format: str = Query("pdf"),
+    _: User = Depends(get_current_user),
+    session: Session = Depends(get_session),
+):
+    insp = session.get(Inspection, inspection_id)
+    if not insp:
+        raise HTTPException(status_code=404, detail="Inspection not found")
+
+    images = session.exec(select(InspectionImage).where(InspectionImage.inspection_id == insp.id).order_by(InspectionImage.id)).all()
+    results = session.exec(select(DeclarationResult).where(DeclarationResult.inspection_id == insp.id).order_by(DeclarationResult.rule_code)).all()
+    inspector = session.get(User, insp.inspector_id)
+    storage = get_storage()
+
+    fmt = format.lower().strip()
+    if fmt == "pdf":
+        data = generate_pdf_report(insp, images, results, inspector, storage)
+        return Response(
+            content=data,
+            media_type="application/pdf",
+            headers={"Content-Disposition": f'attachment; filename="{insp.reference_code}.pdf"'},
+        )
+    if fmt == "docx":
+        data = generate_docx_report(insp, images, results, inspector, storage)
+        return Response(
+            content=data,
+            media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            headers={"Content-Disposition": f'attachment; filename="{insp.reference_code}.docx"'},
+        )
+    raise HTTPException(status_code=400, detail="Unsupported export format; use 'pdf' or 'docx'")
