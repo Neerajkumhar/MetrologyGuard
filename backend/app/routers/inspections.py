@@ -16,7 +16,20 @@ from app.models import DeclarationResult, Inspection, InspectionImage, RuleConfi
 from app.ocr.engine import get_ocr_manager
 from app.ocr.types import OCRBox
 from app.rules.evaluator import PanelInput, evaluate_inspection
-from app.rules.keywords import MRP_KEYWORD_RE, PRICE_AMOUNT_RE, schedule_ii_min_font_mm
+from app.rules.keywords import (
+    CONSUMER_CARE_KW_RE,
+    DATE_VALUE_RE,
+    MANUFACTURER_KEYWORDS,
+    MFG_DATE_KW_RE,
+    MRP_KEYWORD_RE,
+    NET_QTY_RE,
+    PHONE_OR_EMAIL_RE,
+    PIN_CODE_RE,
+    PRICE_AMOUNT_RE,
+    TAX_INCLUSIVE_RE,
+    normalize_ocr_text,
+    schedule_ii_min_font_mm,
+)
 from app.rules.scoring import recompute_from_declarations
 from app.scraper.url_inspector import inspect_product_url
 from app.storage import get_storage
@@ -142,6 +155,31 @@ def _serialize_inspection(session: Session, insp: Inspection) -> dict:
     }
 
 
+def _score_back_of_pack(ocr_text: str) -> int:
+    """Score how strongly an image's OCR text represents back-of-pack Legal Metrology declarations."""
+    norm = normalize_ocr_text(ocr_text)
+    lower = norm.lower()
+    score = 0
+    if any(kw in lower for kw in MANUFACTURER_KEYWORDS):
+        score += 3
+    if PIN_CODE_RE.search(norm):
+        score += 2
+    if NET_QTY_RE.search(norm):
+        score += 3
+    if MRP_KEYWORD_RE.search(norm) or PRICE_AMOUNT_RE.search(norm):
+        score += 3
+    if TAX_INCLUSIVE_RE.search(norm):
+        score += 2
+    if MFG_DATE_KW_RE.search(norm) or DATE_VALUE_RE.search(norm):
+        score += 2
+    if CONSUMER_CARE_KW_RE.search(norm) or PHONE_OR_EMAIL_RE.search(norm):
+        score += 2
+    for cue in ("ingredients", "nutrition", "nutritional", "fssai", "lic. no", "best before", "expiry", "country of origin"):
+        if cue in lower:
+            score += 1
+    return score
+
+
 def _run_pipeline_and_persist(
     session: Session,
     current_user: User,
@@ -158,6 +196,7 @@ def _run_pipeline_and_persist(
     crop_box: tuple[int, int, int, int] | None = None,
     language_override: Optional[str] = None,
     inspector_notes: Optional[str] = None,
+    auto_classify_panels: bool = False,
 ) -> Inspection:
     storage = get_storage()
     ocr_mgr = get_ocr_manager()
@@ -179,10 +218,18 @@ def _run_pipeline_and_persist(
         try:
             prep = preprocess_image(raw_bytes, crop_box=crop_box if idx == 0 else None)
         except ValueError as exc:
+            if auto_classify_panels:
+                # Skip corrupt/unsupported remote assets individually instead of failing the URL scan
+                continue
             raise HTTPException(status_code=400, detail=f"Invalid image '{fname}': {exc}")
+
+        # Skip tiny UI/icon badges (e.g. FSSAI/veg-nonveg dot icons) when inspecting scraped galleries
+        if auto_classify_panels and (max(prep.width, prep.height) < 180 or min(prep.width, prep.height) < 120):
+            continue
 
         ocr_res = ocr_mgr.extract(prep.enhanced_bgr, language_override=language_override)
         thumb_flag = is_thumb or (source_type == "url" and max(prep.width, prep.height) < 500)
+        rec_idx = len(preprocessed_records)
         panel_inputs.append(
             PanelInput(
                 panel_type=panel_type,
@@ -193,10 +240,49 @@ def _run_pipeline_and_persist(
                 contrast_score=prep.contrast_score,
                 ocr_boxes=ocr_res.boxes,
                 is_web_thumbnail=thumb_flag,
-                image_id=idx,
+                image_id=rec_idx,
             )
         )
         preprocessed_records.append((fname, panel_type, raw_bytes, thumb_flag, prep, ocr_res))
+
+    if auto_classify_panels and panel_inputs:
+        scored: list[tuple[PanelInput, int]] = []
+        filtered_panel_inputs: list[PanelInput] = []
+        for p_in in panel_inputs:
+            rec_idx = p_in.image_id or 0
+            fname, _pt, raw_bytes, thumb_flag, prep, ocr_res = preprocessed_records[rec_idx]
+            b_score = _score_back_of_pack(ocr_res.full_text)
+            # Small sparse graphic/badge with no declarations -> treat as evidence badge, not label panel
+            if max(p_in.image_width, p_in.image_height) < 350 and len(p_in.ocr_boxes) <= 2 and b_score == 0:
+                preprocessed_records[rec_idx] = (fname, "evidence", raw_bytes, thumb_flag, None, None)
+                continue
+            scored.append((p_in, b_score))
+
+        if scored:
+            pdp_assigned = False
+            for p_in, b_score in scored:
+                rec_idx = p_in.image_id or 0
+                fname, _pt, raw_bytes, thumb_flag, prep, ocr_res = preprocessed_records[rec_idx]
+                if len(scored) > 1 and (b_score >= 4 or (b_score >= 2 and pdp_assigned)):
+                    new_type = "back"
+                elif not pdp_assigned:
+                    new_type = "pdp"
+                    pdp_assigned = True
+                else:
+                    new_type = "back" if b_score >= 1 else "side"
+                p_in.panel_type = new_type
+                preprocessed_records[rec_idx] = (fname, new_type, raw_bytes, thumb_flag, prep, ocr_res)
+                filtered_panel_inputs.append(p_in)
+
+            # Ensure at least one panel is tagged 'pdp' if all had high declaration scores
+            if not pdp_assigned and filtered_panel_inputs:
+                first = filtered_panel_inputs[0]
+                first.panel_type = "pdp"
+                r_idx = first.image_id or 0
+                fn, _pt, rb, tf, pr, oc = preprocessed_records[r_idx]
+                preprocessed_records[r_idx] = (fn, "pdp", rb, tf, pr, oc)
+
+        panel_inputs = filtered_panel_inputs
 
     summary = evaluate_inspection(
         panels=panel_inputs,
@@ -373,35 +459,20 @@ def scan_url(
         ptype = "pdp" if idx == 0 else "back"
         image_items.append((fname, ptype, data, False))
 
-    try:
-        insp = _run_pipeline_and_persist(
-            session=session,
-            current_user=current_user,
-            source_type="url",
-            image_items=image_items,
-            listing_fields=scraped.listing_fields,
-            product_name=payload.product_name or scraped.product_name,
-            brand=payload.brand or scraped.brand,
-            category=payload.category,
-            source_url=scraped.url,
-            fetch_status="ok",
-            language_override=payload.language_override,
-        )
-    except HTTPException:
-        # Fallback gracefully if a scraped image URL returned non-image bytes
-        insp = _run_pipeline_and_persist(
-            session=session,
-            current_user=current_user,
-            source_type="url",
-            image_items=[],
-            listing_fields=scraped.listing_fields,
-            product_name=payload.product_name or scraped.product_name,
-            brand=payload.brand or scraped.brand,
-            category=payload.category,
-            source_url=scraped.url,
-            fetch_status="ok",
-            language_override=payload.language_override,
-        )
+    insp = _run_pipeline_and_persist(
+        session=session,
+        current_user=current_user,
+        source_type="url",
+        image_items=image_items,
+        listing_fields=scraped.listing_fields,
+        product_name=payload.product_name or scraped.product_name,
+        brand=payload.brand or scraped.brand,
+        category=payload.category,
+        source_url=scraped.url,
+        fetch_status="ok",
+        language_override=payload.language_override,
+        auto_classify_panels=True,
+    )
 
     data = _serialize_inspection(session, insp)
     data["fetch_status"] = "ok"
@@ -456,6 +527,7 @@ async def scan_hybrid(
         fetch_status="blocked",
         language_override=language_override,
         inspector_notes=inspector_notes,
+        auto_classify_panels=True,
     )
     return _serialize_inspection(session, insp)
 

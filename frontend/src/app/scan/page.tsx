@@ -356,6 +356,9 @@ export default function ScanPage() {
           <div className="space-y-5 pt-2 border-t border-slate-100">
             <form onSubmit={handleUrlScan} className="space-y-3">
               <label className="block text-xs font-semibold text-slate-600 uppercase">Product Listing URL</label>
+              <p className="text-xs text-slate-500">
+                Fetches all product gallery images (Flipkart/Amazon/storefronts), filters out UI icons/badges, and auto-detects back-of-pack declaration panels.
+              </p>
               <div className="flex gap-2">
                 <input
                   type="url"

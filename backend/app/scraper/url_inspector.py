@@ -1,6 +1,7 @@
 from dataclasses import dataclass, field
 import ipaddress
 import json
+import re
 import socket
 from typing import Literal, Optional
 from urllib.parse import urljoin, urlparse
@@ -82,6 +83,60 @@ def _is_safe_public_url(url: str, resolve_dns: bool = True) -> tuple[bool, str]:
             # Allow httpx request layer to report DNS failure cleanly
             pass
     return True, ""
+
+
+_NON_PRODUCT_URL_TOKENS = (
+    ".svg",
+    ".gif",
+    "veg-icon",
+    "non-veg",
+    "nonveg",
+    "fssai",
+    "assured",
+    "favicon",
+    "sprite",
+    "/promos/",
+    "/fk-cp-zion/",
+    "badge",
+    "arrow",
+    "loader",
+    "placeholder",
+    "1x1",
+)
+
+_NON_PRODUCT_ALT_TOKENS = ("veg", "non-veg", "fssai", "flipkart assured", "icon", "badge", "logo")
+
+_INLINE_CDN_RE = re.compile(
+    r"https?:\\/\\/[^\s\"'<>]+|https?://[^\s\"'<>]+",
+    re.IGNORECASE,
+)
+
+
+def _normalize_cdn_image_url(raw_url: str, base_url: str) -> str:
+    clean = raw_url.replace("\\/", "/").strip()
+    abs_u = urljoin(base_url, clean)
+    # Upgrade Flipkart template placeholders and thumbnail dimensions to 832x832 high-res
+    abs_u = abs_u.replace("{@width}", "832").replace("{@height}", "832").replace("{@quality}", "70")
+    abs_u = re.sub(r"(/image/)\d{2,3}/\d{2,3}(/)", r"\g<1>832/832\g<2>", abs_u)
+    return abs_u
+
+
+def _is_non_product_asset(url: str, alt_text: str = "") -> bool:
+    lower_u = url.lower()
+    if lower_u.startswith("data:"):
+        return True
+    if any(tok in lower_u for tok in _NON_PRODUCT_URL_TOKENS):
+        return True
+    lower_alt = alt_text.strip().lower()
+    if lower_alt and any(lower_alt == tok or f"{tok} " in lower_alt or f" {tok}" in lower_alt for tok in _NON_PRODUCT_ALT_TOKENS):
+        if "/image/" not in lower_u and "/images/i/" not in lower_u:
+            return True
+    return False
+
+
+def _pick_srcset_url(srcset: str) -> Optional[str]:
+    candidates = [part.strip().split(" ")[0] for part in srcset.split(",") if part.strip()]
+    return candidates[-1] if candidates else None
 
 
 def _looks_blocked(status_code: int, html: str) -> bool:
@@ -218,30 +273,61 @@ def inspect_product_url(url: str, client: httpx.Client | None = None) -> Scraped
                     if mapped not in listing_fields or (mapped == "mrp" and "incl" in v.lower()):
                         listing_fields[mapped] = v
 
-        # Collect up to 5 candidate product images
-        image_urls: list[str] = []
+        # Collect up to 15 unique high-res candidate product images (JSON-LD, OG, <img> gallery, inline script CDN)
+        raw_candidates: list[tuple[str, str]] = []
         ld_images = product_ld.get("image")
         if isinstance(ld_images, str):
-            image_urls.append(ld_images)
+            raw_candidates.append((ld_images, ""))
         elif isinstance(ld_images, list):
-            image_urls.extend(str(u) for u in ld_images if isinstance(u, str))
+            for u in ld_images:
+                if isinstance(u, str):
+                    raw_candidates.append((u, ""))
 
         og_img = soup.find("meta", attrs={"property": "og:image"})
         if og_img and og_img.get("content"):
-            image_urls.append(og_img["content"])
+            raw_candidates.append((og_img["content"], ""))
+
+        for img_tag in soup.find_all("img"):
+            alt = str(img_tag.get("alt") or "")
+            for attr in ("data-old-hires", "data-src", "src"):
+                val = img_tag.get(attr)
+                if isinstance(val, str) and val.strip():
+                    raw_candidates.append((val, alt))
+            srcset = img_tag.get("srcset")
+            if isinstance(srcset, str) and srcset.strip():
+                picked = _pick_srcset_url(srcset)
+                if picked:
+                    raw_candidates.append((picked, alt))
+
+        for script_tag in soup.find_all("script"):
+            script_text = script_tag.string or script_tag.get_text() or ""
+            if not script_text:
+                continue
+            for match in _INLINE_CDN_RE.findall(script_text):
+                if any(cdn in match.lower() for cdn in ("flixcart.com/image", "media-amazon.com/images/i", "ssl-images-amazon.com/images/i")):
+                    raw_candidates.append((match, ""))
 
         deduped_urls: list[str] = []
-        for raw_u in image_urls:
-            abs_u = urljoin(str(resp.url), raw_u.strip())
-            if abs_u not in deduped_urls:
-                deduped_urls.append(abs_u)
-            if len(deduped_urls) >= 5:
+        seen_paths: set[str] = set()
+        for raw_u, alt in raw_candidates:
+            abs_u = _normalize_cdn_image_url(raw_u, str(resp.url))
+            if _is_non_product_asset(abs_u, alt):
+                continue
+            canon_path = f"{urlparse(abs_u).netloc}{urlparse(abs_u).path}".lower()
+            if canon_path in seen_paths or abs_u in deduped_urls:
+                continue
+            seen_paths.add(canon_path)
+            deduped_urls.append(abs_u)
+            if len(deduped_urls) >= 15:
                 break
 
         downloaded: list[tuple[str, bytes]] = []
         for idx, img_url in enumerate(deduped_urls):
             try:
                 img_resp = _get_with_safe_redirects(http, img_url, resolve_dns=(client is None))
+                ctype = (img_resp.headers.get("content-type") or "").lower()
+                if "svg" in ctype:
+                    continue
                 if img_resp.status_code == 200 and img_resp.content:
                     downloaded.append((f"url_image_{idx + 1}.png", img_resp.content))
             except (httpx.HTTPError, ValueError):

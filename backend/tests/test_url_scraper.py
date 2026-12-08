@@ -88,3 +88,62 @@ def test_url_scraper_jsonld_blocked_and_timeout():
     with httpx.Client(transport=httpx.MockTransport(handler_footer)) as client:
         res_ok_footer = inspect_product_url("https://shop.example.com/item/footer", client=client)
     assert res_ok_footer.fetch_status == "ok"
+
+
+def test_url_scraper_flipkart_gallery_back_images_and_icon_filtering():
+    from app.scraper.url_inspector import inspect_product_url
+
+    flipkart_html = """
+    <html>
+      <head>
+        <meta property="og:title" content="Rajbaan Masala Chai 250g" />
+        <script type="application/ld+json">
+          {
+            "@context": "https://schema.org",
+            "@type": "Product",
+            "name": "Rajbaan Masala Chai 250g",
+            "image": "https://rukminim2.flixcart.com/image/416/416/xif0q/tea/front-pack.jpg?q=70"
+          }
+        </script>
+      </head>
+      <body>
+        <img src="https://static-assets-web.flixcart.com/fk-p-linchpin-web/fk-cp-zion/img/veg-icon.svg" alt="Veg" />
+        <img src="https://rukminim2.flixcart.com/www/100/100/promos/fssai-badge.png" alt="FSSAI" />
+        <img src="https://rukminim2.flixcart.com/image/128/128/xif0q/tea/front-pack.jpg?q=70" />
+        <img src="https://rukminim2.flixcart.com/image/128/128/xif0q/tea/back-pack.jpg?q=70" />
+        <img data-src="https://rukminim2.flixcart.com/image/416/416/xif0q/tea/ingredients.jpg?q=70" />
+        <script>
+          window.__INITIAL_STATE__ = {
+            "images": [
+              "https://rukminim2.flixcart.com/image/{@width}/{@height}/xif0q/tea/front-pack.jpg?q={@quality}",
+              "https://rukminim2.flixcart.com/image/{@width}/{@height}/xif0q/tea/back-pack.jpg?q={@quality}",
+              "https://rukminim2.flixcart.com/image/{@width}/{@height}/xif0q/tea/mrp-sticker.jpg?q={@quality}",
+              "https://rukminim2.flixcart.com/image/{@width}/{@height}/xif0q/tea/nutrition.jpg?q={@quality}",
+              "https://rukminim2.flixcart.com/image/{@width}/{@height}/xif0q/tea/usage.jpg?q={@quality}",
+              "https://rukminim2.flixcart.com/image/{@width}/{@height}/xif0q/tea/side-panel.jpg?q={@quality}"
+            ]
+          };
+        </script>
+      </body>
+    </html>
+    """
+    fake_jpg = b"\xff\xd8\xff\xe0" + b"\x00" * 64
+    requested_urls: list[str] = []
+
+    def handler_fk(request: httpx.Request) -> httpx.Response:
+        u = str(request.url)
+        requested_urls.append(u)
+        if request.url.path.endswith(".jpg") or request.url.path.endswith(".png"):
+            return httpx.Response(200, content=fake_jpg, headers={"content-type": "image/jpeg"})
+        return httpx.Response(200, text=flipkart_html, headers={"content-type": "text/html"})
+
+    with httpx.Client(transport=httpx.MockTransport(handler_fk)) as client:
+        res = inspect_product_url("https://www.flipkart.com/rajbaan-masala-chai/p/itm123", client=client)
+
+    assert res.fetch_status == "ok"
+    assert len(res.downloaded_images) == 7
+    assert any("back-pack" in u for u in requested_urls)
+    assert any("mrp-sticker" in u for u in requested_urls)
+    assert any("side-panel" in u for u in requested_urls)
+    assert all("832/832" in u for u in requested_urls if "xif0q/tea" in u)
+    assert not any("veg-icon" in u or "fssai-badge" in u for u in requested_urls)

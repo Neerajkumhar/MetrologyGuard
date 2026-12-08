@@ -208,5 +208,74 @@ def test_scan_blocked_url_hybrid_verify_rbac_and_corrupt_upload(temp_db, monkeyp
             json={"inspector_notes": "Admin checked"},
             headers=adm_headers,
         ).status_code == 200
+
+        # 13) Multi-image URL scan analyzes ALL images, skips tiny FSSAI/veg icon & corrupt file, and detects BACK panel
+        class MultiImageOCRManager:
+            def extract(self, image_bgr, language_override=None):
+                h, w = image_bgr.shape[:2]
+                if w == 900:
+                    return OCRResult(
+                        boxes=[
+                            OCRBox("Mfd by Rajbaan Foods Pvt Ltd, Jaipur 302001", (20, 40, 450, 28), 0.94, "en"),
+                            OCRBox("Net Wt: 250 g", (20, 90, 200, 28), 0.95, "en"),
+                            OCRBox("MRP Rs. 199.00 (Incl. of all taxes)", (20, 140, 360, 28), 0.94, "en"),
+                            OCRBox("Pkd: 11/2026", (20, 190, 180, 24), 0.92, "en"),
+                            OCRBox("Consumer Care: 1800-11-2233", (20, 240, 280, 24), 0.91, "en"),
+                        ],
+                        detected_languages=["en"],
+                        avg_confidence=0.93,
+                        full_text="Mfd by Rajbaan Foods Pvt Ltd, Jaipur 302001\nNet Wt: 250 g\nMRP Rs. 199.00 (Incl. of all taxes)\nPkd: 11/2026",
+                    )
+                return OCRResult(
+                    boxes=[OCRBox("RAJBAAN MASALA CHAI", (30, 50, 300, 40), 0.95, "en")],
+                    detected_languages=["en"],
+                    avg_confidence=0.95,
+                    full_text="RAJBAAN MASALA CHAI",
+                )
+
+        def _img_w(w: int, h: int) -> bytes:
+            im = np.full((h, w, 3), 245, dtype=np.uint8)
+            cv2.rectangle(im, (10, 10), (w - 10, h - 10), (20, 20, 20), 4)
+            cv2.putText(im, f"IMG {w}x{h}", (20, h // 2), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 0), 2)
+            ok_i, buf_i = cv2.imencode(".png", im)
+            assert ok_i
+            return buf_i.tobytes()
+
+        set_ocr_manager(MultiImageOCRManager())
+        monkeypatch.setattr(
+            insp_router,
+            "inspect_product_url",
+            lambda url: ScrapedListing(
+                fetch_status="ok",
+                reason=None,
+                url=url,
+                product_name="Rajbaan Masala Chai 250g",
+                brand="Rajbaan",
+                listing_fields={},
+                downloaded_images=[
+                    ("front.png", _img_w(800, 600)),
+                    ("veg_dot_badge.png", _img_w(100, 100)),
+                    ("corrupt.png", b"not-an-image"),
+                    ("back_pack.png", _img_w(900, 600)),
+                ],
+            ),
+        )
+        fk_scan = client.post(
+            "/api/inspections/scan-url",
+            json={"url": "https://www.flipkart.com/rajbaan-masala-chai/p/itm123"},
+            headers=insp_headers,
+        )
+        assert fk_scan.status_code == 200
+        fk_body = fk_scan.json()
+        assert fk_body["fetch_status"] == "ok"
+        panel_types_saved = [img["panel_type"] for img in fk_body["images"]]
+        assert "pdp" in panel_types_saved
+        assert "back" in panel_types_saved
+        assert len([p for p in panel_types_saved if p in {"pdp", "back"}]) == 2
+        res_by_code = {r["rule_code"]: r for r in fk_body["results"]}
+        assert res_by_code["R-01"]["status"] == "pass"
+        assert res_by_code["R-03"]["status"] == "pass"
+        assert res_by_code["R-04"]["status"] == "pass"
+        assert res_by_code["R-05"]["status"] == "pass"
     finally:
         set_ocr_manager(None)
