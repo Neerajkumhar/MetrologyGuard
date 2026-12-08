@@ -147,3 +147,94 @@ def test_url_scraper_flipkart_gallery_back_images_and_icon_filtering():
     assert any("side-panel" in u for u in requested_urls)
     assert all("832/832" in u for u in requested_urls if "xif0q/tea" in u)
     assert not any("veg-icon" in u or "fssai-badge" in u for u in requested_urls)
+
+
+def test_url_scraper_amazon_colorimages_no_css_and_visual_dedup():
+    import cv2
+    import numpy as np
+    from app.scraper.url_inspector import inspect_product_url
+
+    def _make_photo(w: int, h: int, seed_color: int) -> bytes:
+        im = np.full((h, w, 3), 240, dtype=np.uint8)
+        cv2.rectangle(im, (w // 6, h // 6), (w * 5 // 6, h * 5 // 6), (seed_color, 40, 200 - seed_color), -1)
+        cv2.putText(im, f"PKG {seed_color}", (w // 4, h // 2), cv2.FONT_HERSHEY_SIMPLEX, max(0.5, w / 500.0), (255, 255, 255), 2)
+        ok, buf = cv2.imencode(".jpg", im)
+        assert ok
+        return buf.tobytes()
+
+    hi_1 = _make_photo(800, 800, 30)
+    dup_low_1 = _make_photo(300, 300, 30)  # visually identical to hi_1 at lower res!
+    hi_2 = _make_photo(800, 800, 150)
+    hi_3 = _make_photo(900, 700, 90)
+
+    am_html = """
+    <html>
+      <head>
+        <title>Rajbaan Chai : Amazon.in</title>
+        <link rel="stylesheet" href="https://m.media-amazon.com/images/I/011Z7ejCvBL.css?AUIClients/" />
+        <script src="https://m.media-amazon.com/images/I/01OfyCPc0uL.js?AUIClients/"></script>
+      </head>
+      <body>
+        <img src="https://m.media-amazon.com/images/I/51dupLow1L.jpg" />
+        <script>
+          var data = {
+            'colorImages': { 'initial': A.$.parseJSON('[{"hiRes":"https://m.media-amazon.com/images/I/61photoOneL._SL1024_.jpg","thumb":"https://m.media-amazon.com/images/I/51dupLow1L._SX38_SY50_CR,0,0,38,50_.jpg","large":"https://m.media-amazon.com/images/I/51dupLow1L.jpg","main":{"https://m.media-amazon.com/images/I/61photoOneL._SX342_.jpg":[342,342]}},{"hiRes":"https://m.media-amazon.com/images/I/71photoTwoL._SL1024_.jpg","thumb":"https://m.media-amazon.com/images/I/71photoTwoL._SX38_SY50_.jpg"},{"hiRes":"https://m.media-amazon.com/images/I/71backPackL._SL1024_.jpg","thumb":"https://m.media-amazon.com/images/I/71backPackL._SX38_SY50_.jpg"}]') }
+          };
+        </script>
+      </body>
+    </html>
+    """
+    requested: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        u = str(request.url)
+        requested.append(u)
+        if "61photoOneL" in u:
+            return httpx.Response(200, content=hi_1, headers={"content-type": "image/jpeg"})
+        if "51dupLow1L" in u:
+            return httpx.Response(200, content=dup_low_1, headers={"content-type": "image/jpeg"})
+        if "71photoTwoL" in u:
+            return httpx.Response(200, content=hi_2, headers={"content-type": "image/jpeg"})
+        if "71backPackL" in u:
+            return httpx.Response(200, content=hi_3, headers={"content-type": "image/jpeg"})
+        return httpx.Response(200, text=am_html, headers={"content-type": "text/html"})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        res = inspect_product_url("https://www.amazon.in/dp/B0HTYQS5MD", client=client)
+
+    assert res.fetch_status == "ok"
+    # Zero .js/.css or _SX38_SY50_ tiny thumb requests
+    assert not any(u.endswith(".css") or u.endswith(".js") or "_SX38_SY50_" in u for u in requested)
+    # 51dupLow1L visually matches 61photoOneL -> deduplicated down to 3 unique high-res photos!
+    assert len(res.downloaded_images) == 3
+    assert all(len(data) >= min(len(hi_1), len(hi_2), len(hi_3)) for _, data in res.downloaded_images)
+
+
+def test_url_scraper_flipkart_dedup_across_hosts_and_resolutions():
+    from app.scraper.url_inspector import inspect_product_url
+
+    fk_html = """
+    <html><body>
+      <img src="https://rukminim1.flixcart.com/image/416/416/xif0q/tea/same-front.jpg?q=70" />
+      <img src="https://rukminim2.flixcart.com/image/832/832/xif0q/tea/same-front.jpg?q=70" />
+      <img src="https://rukminim2.flixcart.com/image/1500/1500/xif0q/tea/same-front.jpg?q=70" />
+      <img src="https://rukminim2.flixcart.com/image/832/832/xif0q/tea/back-pack.jpg?q=70" />
+    </body></html>
+    """
+    fake_jpg = b"\xff\xd8\xff\xe0" + b"\x00" * 64
+    requested: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        u = str(request.url)
+        requested.append(u)
+        if ".jpg" in u:
+            return httpx.Response(200, content=fake_jpg, headers={"content-type": "image/jpeg"})
+        return httpx.Response(200, text=fk_html, headers={"content-type": "text/html"})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        res = inspect_product_url("https://www.flipkart.com/tea/p/itm1", client=client)
+
+    assert res.fetch_status == "ok"
+    assert len(res.downloaded_images) == 2
+    assert len([u for u in requested if "same-front" in u]) == 1
+    assert len([u for u in requested if "back-pack" in u]) == 1

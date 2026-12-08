@@ -7,8 +7,10 @@ from typing import Literal, Optional
 from urllib.parse import urljoin, urlparse
 
 from bs4 import BeautifulSoup
+import cv2
 import extruct
 import httpx
+import numpy as np
 
 
 _BLOCKED_MARKERS = (
@@ -88,6 +90,8 @@ def _is_safe_public_url(url: str, resolve_dns: bool = True) -> tuple[bool, str]:
 _NON_PRODUCT_URL_TOKENS = (
     ".svg",
     ".gif",
+    ".css",
+    ".js",
     "veg-icon",
     "non-veg-icon",
     "fssai-badge",
@@ -105,18 +109,35 @@ _NON_PRODUCT_URL_TOKENS = (
 _NON_PRODUCT_ALT_TOKENS = ("veg", "non-veg", "fssai", "flipkart assured", "icon", "badge", "logo")
 
 _INLINE_CDN_RE = re.compile(
-    r"https?:\\/\\/[^\s\"'<>]+|https?://[^\s\"'<>]+",
+    r"https?:(?:\\/|/)+[^\s\"'<>\\&]+?\.(?:jpg|jpeg|png|webp)(?:\?[^\s\"'<>\\&]*)?",
     re.IGNORECASE,
 )
+
+_AMAZON_TINY_THUMB_RE = re.compile(r"\._(?:SX|SY|SS|AC_US|AC_SR)(\d+)(?:_\w+|,[^_]+)*_\.", re.IGNORECASE)
+_AMAZON_MOD_RE = re.compile(r"(/images/I/[A-Za-z0-9+%-]+?)(?:\.[^./]+)?\.(jpg|jpeg|png|webp)$", re.IGNORECASE)
+_HIRES_RE = re.compile(r'"hiRes"\s*:\s*"(https?://[^"]+)"', re.IGNORECASE)
 
 
 def _normalize_cdn_image_url(raw_url: str, base_url: str) -> str:
     clean = raw_url.replace("\\/", "/").strip()
     abs_u = urljoin(base_url, clean)
-    # Upgrade Flipkart template placeholders and thumbnail dimensions to 832x832 high-res
+    # Upgrade Flipkart template placeholders and any resolution path to 832x832 high-res
     abs_u = abs_u.replace("{@width}", "832").replace("{@height}", "832").replace("{@quality}", "70")
-    abs_u = re.sub(r"(/image/)\d{2,3}/\d{2,3}(/)", r"\g<1>832/832\g<2>", abs_u)
+    abs_u = re.sub(r"(/image/)\d{2,4}/\d{2,4}(/)", r"\g<1>832/832\g<2>", abs_u)
     return abs_u
+
+
+def _canonical_image_key(abs_u: str) -> str:
+    parsed = urlparse(abs_u)
+    host = parsed.netloc.lower()
+    path = parsed.path.lower()
+    if "flixcart.com" in host:
+        norm_path = re.sub(r"^/image/\d+/\d+/", "/image/", path)
+        return f"flixcart:{norm_path}"
+    m_am = _AMAZON_MOD_RE.search(path)
+    if "media-amazon.com" in host and m_am:
+        return f"amazon:{m_am.group(1)}"
+    return f"{host}{path}"
 
 
 def _is_non_product_asset(url: str, alt_text: str = "") -> bool:
@@ -125,11 +146,43 @@ def _is_non_product_asset(url: str, alt_text: str = "") -> bool:
         return True
     if any(tok in lower_u for tok in _NON_PRODUCT_URL_TOKENS):
         return True
+    m_tiny = _AMAZON_TINY_THUMB_RE.search(url)
+    if m_tiny and int(m_tiny.group(1)) < 200:
+        return True
     lower_alt = alt_text.strip().lower()
     if lower_alt and any(lower_alt == tok or f"{tok} " in lower_alt or f" {tok}" in lower_alt for tok in _NON_PRODUCT_ALT_TOKENS):
         if "/image/" not in lower_u and "/images/i/" not in lower_u:
             return True
     return False
+
+
+def _deduplicate_downloaded_images(items: list[tuple[str, bytes]]) -> list[tuple[str, bytes]]:
+    """Drop visually identical duplicate photos (e.g. same label in 2 resolutions), keeping highest res."""
+    kept: list[tuple[str, bytes, int, Optional[np.ndarray]]] = []
+    for fname, raw in items:
+        arr = np.frombuffer(raw, dtype=np.uint8)
+        img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if img is None or img.size == 0:
+            kept.append((fname, raw, len(raw), None))
+            continue
+        h, w = img.shape[:2]
+        area = w * h
+        sig = cv2.resize(img, (16, 16), interpolation=cv2.INTER_AREA).astype(np.float32)
+
+        dup_idx: Optional[int] = None
+        for idx, (_kf, _kr, _ka, ksig) in enumerate(kept):
+            if ksig is None:
+                continue
+            if float(np.mean(np.abs(sig - ksig))) < 10.0:
+                dup_idx = idx
+                break
+
+        if dup_idx is None:
+            kept.append((fname, raw, area, sig))
+        elif area > kept[dup_idx][2]:
+            kept[dup_idx] = (fname, raw, area, sig)
+
+    return [(fname, raw) for fname, raw, _, _ in kept]
 
 
 def _pick_srcset_url(srcset: str) -> Optional[str]:
@@ -271,8 +324,13 @@ def inspect_product_url(url: str, client: httpx.Client | None = None) -> Scraped
                     if mapped not in listing_fields or (mapped == "mrp" and "incl" in v.lower()):
                         listing_fields[mapped] = v
 
-        # Collect up to 15 unique high-res candidate product images (JSON-LD, OG, <img> gallery, inline script CDN)
+        # Collect up to 25 unique high-res candidate product images (Amazon hiRes, JSON-LD, OG, gallery, script CDN)
         raw_candidates: list[tuple[str, str]] = []
+
+        # 1) Prioritize Amazon colorImages hiRes URLs when present
+        for hires_u in _HIRES_RE.findall(html.replace("\\/", "/")):
+            raw_candidates.append((hires_u, ""))
+
         ld_images = product_ld.get("image")
         if isinstance(ld_images, str):
             raw_candidates.append((ld_images, ""))
@@ -307,15 +365,15 @@ def inspect_product_url(url: str, client: httpx.Client | None = None) -> Scraped
                     raw_candidates.append((match, ""))
 
         deduped_urls: list[str] = []
-        seen_paths: set[str] = set()
+        seen_keys: set[str] = set()
         for raw_u, alt in raw_candidates:
             abs_u = _normalize_cdn_image_url(raw_u, str(resp.url))
             if _is_non_product_asset(abs_u, alt):
                 continue
-            canon_path = f"{urlparse(abs_u).netloc}{urlparse(abs_u).path}".lower()
-            if canon_path in seen_paths or abs_u in deduped_urls:
+            canon_key = _canonical_image_key(abs_u)
+            if canon_key in seen_keys or abs_u in deduped_urls:
                 continue
-            seen_paths.add(canon_path)
+            seen_keys.add(canon_key)
             deduped_urls.append(abs_u)
             if len(deduped_urls) >= 25:
                 break
@@ -325,12 +383,14 @@ def inspect_product_url(url: str, client: httpx.Client | None = None) -> Scraped
             try:
                 img_resp = _get_with_safe_redirects(http, img_url, resolve_dns=(client is None))
                 ctype = (img_resp.headers.get("content-type") or "").lower()
-                if "svg" in ctype:
+                if "svg" in ctype or "javascript" in ctype or "css" in ctype or "html" in ctype:
                     continue
                 if img_resp.status_code == 200 and img_resp.content:
                     downloaded.append((f"url_image_{idx + 1}.png", img_resp.content))
             except (httpx.HTTPError, ValueError):
                 continue
+
+        downloaded = _deduplicate_downloaded_images(downloaded)
 
         return ScrapedListing(
             fetch_status="ok",

@@ -223,8 +223,8 @@ def _run_pipeline_and_persist(
                 continue
             raise HTTPException(status_code=400, detail=f"Invalid image '{fname}': {exc}")
 
-        # Skip tiny UI/icon badges (e.g. FSSAI/veg-nonveg dot icons) when inspecting scraped galleries
-        if auto_classify_panels and (max(prep.width, prep.height) < 180 or min(prep.width, prep.height) < 120):
+        # Skip tiny UI/icon badges & 1x1 tracking pixels when inspecting scraped galleries
+        if auto_classify_panels and (max(prep.width, prep.height) < 200 or min(prep.width, prep.height) < 190):
             continue
 
         ocr_res = ocr_mgr.extract(prep.enhanced_bgr, language_override=language_override)
