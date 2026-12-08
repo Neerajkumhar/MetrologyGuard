@@ -7,12 +7,15 @@ import { apiFetch, InspectionDetail } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 
 const CATEGORIES = [
-  "FMCG / Packaged Food",
-  "Food & Beverage",
+  "Packaged Food (General)",
+  "Tea / Coffee / Spices",
+  "Beverage / Liquid Food",
+  "Health Supplement / Nutraceutical",
+  "Imported Food",
   "Cosmetics & Personal Care",
   "Electronics & Appliances",
   "Household & Cleaning",
-  "Other",
+  "General Non-Food / Other",
 ];
 
 const LANGUAGES = [

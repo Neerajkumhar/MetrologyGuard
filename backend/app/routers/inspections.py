@@ -12,7 +12,16 @@ from app.db import get_session
 from app.exports.csv_export import generate_csv_export
 from app.exports.docx_report import generate_docx_report
 from app.exports.pdf_report import generate_pdf_report
-from app.models import DeclarationResult, Inspection, InspectionImage, RuleConfig, SystemSettings, User
+from app.models import (
+    DeclarationResult,
+    FoodComplianceAssessment,
+    Inspection,
+    InspectionImage,
+    RuleConfig,
+    SystemSettings,
+    User,
+)
+from app.vision.symbols import detect_dietary_symbol
 from app.ocr.engine import get_ocr_manager
 from app.ocr.types import OCRBox
 from app.rules.evaluator import PanelInput, evaluate_inspection
@@ -75,10 +84,48 @@ def _parse_crop_box(raw: Optional[str]) -> tuple[int, int, int, int] | None:
     return None
 
 
+def _deserialize_assessment(row: FoodComplianceAssessment | None) -> dict | None:
+    if not row:
+        return None
+    def _loads(raw: str, default):
+        try:
+            return json.loads(raw) if raw else default
+        except Exception:
+            return default
+    return {
+        "regulatory_scope": row.regulatory_scope,
+        "food_sub_category": row.food_sub_category,
+        "profile": _loads(row.profile_json, []),
+        "ingredients": _loads(row.ingredients_json, {}),
+        "nutrition": _loads(row.nutrition_json, {}),
+        "regulatory_matrix": _loads(row.regulatory_json, []),
+        "narratives": _loads(row.narratives_json, {}),
+        "vision_symbols": _loads(row.vision_symbols_json, {}),
+    }
+
+
+def _upsert_assessment(session: Session, insp_id: int, assessment: dict) -> None:
+    existing = session.exec(
+        select(FoodComplianceAssessment).where(FoodComplianceAssessment.inspection_id == insp_id)
+    ).first()
+    row = existing or FoodComplianceAssessment(inspection_id=insp_id)
+    row.regulatory_scope = assessment.get("regulatory_scope", "lmpc_only")
+    row.food_sub_category = assessment.get("food_sub_category", "non_food_commodity")
+    row.profile_json = json.dumps(assessment.get("profile", []))
+    row.ingredients_json = json.dumps(assessment.get("ingredients", {}))
+    row.nutrition_json = json.dumps(assessment.get("nutrition", {}))
+    row.regulatory_json = json.dumps(assessment.get("regulatory_matrix", []))
+    row.narratives_json = json.dumps(assessment.get("narratives", {}))
+    row.vision_symbols_json = json.dumps(assessment.get("vision_symbols", {}))
+    row.updated_at = datetime.now(timezone.utc)
+    session.add(row)
+
+
 def _serialize_inspection(session: Session, insp: Inspection) -> dict:
     storage = get_storage()
     images = session.exec(select(InspectionImage).where(InspectionImage.inspection_id == insp.id).order_by(InspectionImage.id)).all()
     results = session.exec(select(DeclarationResult).where(DeclarationResult.inspection_id == insp.id).order_by(DeclarationResult.rule_code)).all()
+    assess_row = session.exec(select(FoodComplianceAssessment).where(FoodComplianceAssessment.inspection_id == insp.id)).first()
     inspector = session.get(User, insp.inspector_id)
 
     img_payloads = []
@@ -152,6 +199,7 @@ def _serialize_inspection(session: Session, insp: Inspection) -> dict:
         "updated_at": insp.updated_at.isoformat(),
         "images": img_payloads,
         "results": res_payloads,
+        "assessment": _deserialize_assessment(assess_row),
     }
 
 
@@ -207,6 +255,7 @@ def _run_pipeline_and_persist(
     preprocessed_records: list[tuple[str, str, bytes, bool, object, object]] = []
     panel_inputs: list[PanelInput] = []
 
+    best_symbol: dict | None = None
     for idx, (fname, panel_type, raw_bytes, is_thumb) in enumerate(image_items):
         if panel_type == "evidence":
             try:
@@ -228,6 +277,19 @@ def _run_pipeline_and_persist(
             continue
 
         ocr_res = ocr_mgr.extract(prep.enhanced_bgr, language_override=language_override)
+        sym_res = detect_dietary_symbol(raw_bytes, ocr_text=ocr_res.full_text)
+        if sym_res.status != "not_detected" and (
+            best_symbol is None
+            or (sym_res.detection_method == "opencv_shape" and best_symbol.get("detection_method") != "opencv_shape")
+            or sym_res.confidence > float(best_symbol.get("confidence", 0.0))
+        ):
+            best_symbol = {
+                "status": sym_res.status,
+                "confidence": sym_res.confidence,
+                "bbox": list(sym_res.bbox) if sym_res.bbox else None,
+                "detection_method": sym_res.detection_method,
+                "message": sym_res.message,
+            }
         thumb_flag = is_thumb or (source_type == "url" and max(prep.width, prep.height) < 500)
         rec_idx = len(preprocessed_records)
         panel_inputs.append(
@@ -285,6 +347,9 @@ def _run_pipeline_and_persist(
         rule_configs=rule_configs,
         settings=settings_row,
         source_type=source_type,
+        brand=brand,
+        category=category,
+        veg_symbol_info=best_symbol,
     )
 
     insp = Inspection(
@@ -379,6 +444,9 @@ def _run_pipeline_and_persist(
                 message=r.message,
             )
         )
+
+    if summary.assessment and insp.id is not None:
+        _upsert_assessment(session, insp.id, summary.assessment)
 
     session.commit()
     session.refresh(insp)
@@ -643,6 +711,64 @@ def verify_inspection(
 
     score, overall_status = recompute_from_declarations(results, rule_configs, avg_conf, settings_row)
 
+    # Recompute FoodComplianceAssessment when metadata (category/product/brand) or overrides change
+    meta_changed = any(v is not None for v in (payload.category, payload.product_name, payload.brand))
+    assess_row = session.exec(select(FoodComplianceAssessment).where(FoodComplianceAssessment.inspection_id == insp.id)).first()
+    if meta_changed or payload.overrides or assess_row is None:
+        reconstructed_panels: list[PanelInput] = []
+        for img in non_ev_images:
+            raw_boxes = []
+            try:
+                for b in json.loads(img.ocr_raw_json or "[]"):
+                    raw_boxes.append(
+                        OCRBox(
+                            text=str(b.get("text", "")),
+                            bbox=tuple(int(x) for x in b.get("bbox", [0, 0, 1, 1])),
+                            confidence=float(b.get("confidence", 0.0)),
+                            script=str(b.get("script", "en")),
+                        )
+                    )
+            except Exception:
+                pass
+            reconstructed_panels.append(
+                PanelInput(
+                    panel_type=img.panel_type,
+                    image_width=img.image_width,
+                    image_height=img.image_height,
+                    pdp_pixel_height=img.pdp_pixel_height,
+                    blur_score=img.blur_score,
+                    contrast_score=img.contrast_score,
+                    ocr_boxes=raw_boxes,
+                    image_id=img.id,
+                )
+            )
+        prior_sym = None
+        if assess_row and assess_row.vision_symbols_json:
+            try:
+                prior_sym = json.loads(assess_row.vision_symbols_json)
+            except Exception:
+                prior_sym = None
+        verified_fields = {r.rule_name: r.verified_value for r in results if r.verified_value}
+        re_summary = evaluate_inspection(
+            panels=reconstructed_panels,
+            listing_fields=verified_fields or None,
+            product_name=insp.product_name,
+            package_width_cm=insp.package_width_cm,
+            package_height_cm=insp.package_height_cm,
+            rule_configs=rule_configs,
+            settings=settings_row,
+            source_type=insp.source_type,
+            brand=insp.brand,
+            category=insp.category,
+            veg_symbol_info=prior_sym,
+        )
+        if re_summary.assessment and insp.id is not None:
+            re_summary.assessment["narratives"]["executive_summary"] = (
+                f"{insp.product_name} audited under scope '{re_summary.assessment['regulatory_scope']}' — "
+                f"Score: {score}/100 ({overall_status.upper()})."
+            )
+            _upsert_assessment(session, insp.id, re_summary.assessment)
+
     insp.compliance_score = score
     insp.status = overall_status
     insp.updated_at = datetime.now(timezone.utc)
@@ -801,19 +927,21 @@ def export_single_inspection(
 
     images = session.exec(select(InspectionImage).where(InspectionImage.inspection_id == insp.id).order_by(InspectionImage.id)).all()
     results = session.exec(select(DeclarationResult).where(DeclarationResult.inspection_id == insp.id).order_by(DeclarationResult.rule_code)).all()
+    assess_row = session.exec(select(FoodComplianceAssessment).where(FoodComplianceAssessment.inspection_id == insp.id)).first()
+    assessment = _deserialize_assessment(assess_row)
     inspector = session.get(User, insp.inspector_id)
     storage = get_storage()
 
     fmt = format.lower().strip()
     if fmt == "pdf":
-        data = generate_pdf_report(insp, images, results, inspector, storage)
+        data = generate_pdf_report(insp, images, results, inspector, storage, assessment=assessment)
         return Response(
             content=data,
             media_type="application/pdf",
             headers={"Content-Disposition": f'attachment; filename="{insp.reference_code}.pdf"'},
         )
     if fmt == "docx":
-        data = generate_docx_report(insp, images, results, inspector, storage)
+        data = generate_docx_report(insp, images, results, inspector, storage, assessment=assessment)
         return Response(
             content=data,
             media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",

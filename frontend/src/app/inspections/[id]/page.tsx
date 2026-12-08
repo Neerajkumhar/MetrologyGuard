@@ -6,12 +6,14 @@ import { FileText, FileSpreadsheet, Upload, Check, X } from "lucide-react";
 import { apiFetch, DeclarationResultItem, downloadFile, InspectionDetail, mediaUrl } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { BBoxCanvas } from "@/components/BBoxCanvas";
+import { FoodAuditTabs } from "@/components/FoodAuditTabs";
 import { StatusBadge } from "@/components/StatusBadge";
 
 export default function InspectionDetailPage() {
   const { id } = useParams<{ id: string }>();
   const { user, loading } = useAuth();
   const [data, setData] = useState<InspectionDetail | null>(null);
+  const [activeTab, setActiveTab] = useState<"checklist" | "profile" | "ingredients" | "nutrition" | "regulatory">("checklist");
   const [activeImgIdx, setActiveImgIdx] = useState(0);
   const [editingRule, setEditingRule] = useState<DeclarationResultItem | null>(null);
   const [overrideVal, setOverrideVal] = useState("");
@@ -150,6 +152,52 @@ export default function InspectionDetailPage() {
 
       {error && <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-rose-700 text-sm">{error}</div>}
 
+      {data.assessment && (
+        <div className="bg-white rounded-xl border border-slate-200 px-4 py-2.5 shadow-sm flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap gap-1.5">
+            {(
+              [
+                ["checklist", `Checklist (${data.results.length} Rules)`],
+                ["profile", "20-Field Profile"],
+                ["ingredients", "Ingredients & Additives"],
+                ["nutrition", "Nutrition & Claims"],
+                ["regulatory", "Regulatory Matrix"],
+              ] as const
+            ).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                onClick={() => setActiveTab(key)}
+                className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition ${
+                  activeTab === key ? "bg-slate-900 text-white" : "bg-slate-100 text-slate-700 hover:bg-slate-200"
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          <div className="flex items-center gap-2 text-xs">
+            <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-700 font-medium">
+              Scope: {data.assessment.regulatory_scope} ({data.assessment.food_sub_category.replace(/_/g, " ")})
+            </span>
+            {data.assessment.vision_symbols?.status && data.assessment.vision_symbols.status !== "not_detected" && (
+              <span
+                className={`px-2 py-0.5 rounded font-semibold ${
+                  data.assessment.vision_symbols.status === "veg"
+                    ? "bg-emerald-100 text-emerald-800"
+                    : "bg-amber-100 text-amber-800"
+                }`}
+              >
+                {data.assessment.vision_symbols.status === "veg" ? "VEG EMBLEM" : "NON-VEG EMBLEM"}
+              </span>
+            )}
+          </div>
+        </div>
+      )}
+
+      {data.assessment && activeTab !== "checklist" ? (
+        <FoodAuditTabs activeTab={activeTab} assessment={data.assessment} />
+      ) : (
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         {/* Left: Interactive BBox Canvas & Evidence */}
         <div className="space-y-4">
@@ -218,7 +266,7 @@ export default function InspectionDetailPage() {
         {/* Right: Rule Checklist & Calibration */}
         <div className="space-y-4">
           <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm space-y-3">
-            <h2 className="text-sm font-semibold text-slate-900">Legal Metrology (2011 Rules) Checklist</h2>
+            <h2 className="text-sm font-semibold text-slate-900">Compliance Rules Checklist ({data.results.length})</h2>
             <div className="divide-y divide-slate-100">
               {data.results.map((r) => (
                 <div key={r.id} className="py-3 space-y-1">
@@ -303,6 +351,7 @@ export default function InspectionDetailPage() {
           )}
         </div>
       </div>
+      )}
 
       {editingRule && (
         <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">

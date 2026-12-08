@@ -1,7 +1,10 @@
 from dataclasses import dataclass
-from typing import Optional
+from typing import Any, Optional
 from app.models import RuleConfig, SystemSettings
 from app.ocr.types import OCRBox
+from app.vision.symbols import detect_dietary_symbol
+from app.rules.food_kb import classify_scope_and_subcategory
+from app.rules.ingredients import analyze_ingredients
 from app.rules.keywords import (
     ADDRESS_HINT_RE,
     CONSUMER_CARE_KW_RE,
@@ -20,6 +23,9 @@ from app.rules.keywords import (
     parse_price_float,
     schedule_ii_min_font_mm,
 )
+from app.rules.nutrition import analyze_nutrition_and_claims
+from app.rules.profile_extractor import extract_product_profile
+from app.rules.regulatory_matrix import build_report_narratives, evaluate_regulatory_matrix
 from app.rules.scoring import compute_score_and_status
 
 
@@ -59,6 +65,7 @@ class EvaluationSummary:
     compliance_score: int
     overall_status: str
     avg_ocr_confidence: float
+    assessment: Optional[dict[str, Any]] = None
 
 
 def _flatten_entries(
@@ -101,6 +108,9 @@ def evaluate_inspection(
     rule_configs: list[RuleConfig],
     settings: SystemSettings,
     source_type: str = "image",
+    brand: str | None = None,
+    category: str | None = None,
+    veg_symbol_info: dict[str, Any] | None = None,
 ) -> EvaluationSummary:
     """Evaluate Legal Metrology (Packaged Commodities) Rules, 2011 across panels and listing text."""
     entries = _flatten_entries(panels, listing_fields)
@@ -506,15 +516,197 @@ def evaluate_inspection(
             RuleEvaluation("R-08", "PDP Placement Check", "pass", "pass", "Single-panel / listing", panels[0].panel_type if panels else "listing", _panel_img_id(panels[0]) if panels else None, None, None, None, "Primary view evaluated.")
         )
 
+    # Food & FSSAI assessment (R-09..R-12 emitted only when regulatory_scope == 'food_and_lmpc')
+    combined_text = "\n".join(e[0] for e in entries)
+    if product_name:
+        combined_text = f"{product_name}\n{combined_text}"
+    if brand:
+        combined_text = f"{brand}\n{combined_text}"
+
+    if veg_symbol_info is None:
+        sym = detect_dietary_symbol(b"", ocr_text=combined_text)
+        v_sym = {
+            "status": sym.status,
+            "confidence": sym.confidence,
+            "bbox": list(sym.bbox) if sym.bbox else None,
+            "detection_method": sym.detection_method,
+            "message": sym.message,
+        }
+    else:
+        v_sym = veg_symbol_info
+    scope, sub_cat = classify_scope_and_subcategory(category, combined_text)
+
+    ing_res = analyze_ingredients(
+        combined_text,
+        product_name=product_name,
+        food_sub_category=sub_cat,
+        veg_symbol_status=v_sym.get("status", "not_detected"),
+    )
+    nut_res = analyze_nutrition_and_claims(
+        combined_text,
+        product_name=product_name,
+        ingredients_analysis=ing_res,
+        food_sub_category=sub_cat,
+    )
+
+    is_url_only = source_type == "url"
+    if scope == "food_and_lmpc":
+        # R-09: Ingredients & Additive Declarations
+        prohibited_cols = [c for c in ing_res["colours_detected"] if c["status"] in {"prohibited", "prohibited_in_category"}]
+        sweet_miss = [s for s in ing_res["sweeteners_detected"] if not s["warning_present"]]
+        if prohibited_cols or ing_res["claim_conflicts"]:
+            issues = [c["name"] + " (PROHIBITED)" for c in prohibited_cols] + [c["conflict"] for c in ing_res["claim_conflicts"]]
+            results.append(
+                RuleEvaluation("R-09", "Ingredients & Additive Declarations", "fail", "critical", ing_res["raw_ingredients_text"], "back", None, None, None, None, "; ".join(issues))
+            )
+        elif ing_res["single_ingredient_exempt"]:
+            results.append(
+                RuleEvaluation("R-09", "Ingredients & Additive Declarations", "pass", "pass", "Exempt (Single-ingredient)", "back", None, None, None, None, "Single-ingredient spice/tea/coffee exempt from ingredient list under FSSAI Reg 5(2).")
+            )
+        elif not ing_res["raw_ingredients_text"]:
+            sev = "warning" if is_url_only else "critical"
+            st = "warning" if is_url_only else "fail"
+            msg = "Ingredients list not visible in e-commerce listing — upload back label for verification." if is_url_only else "Missing mandatory Ingredients list (FSSAI Reg 5(2))."
+            results.append(RuleEvaluation("R-09", "Ingredients & Additive Declarations", st, sev, None, None, None, None, None, None, msg))
+        elif ing_res["ordering_status"] == "fail" or ing_res["percentage_sum_status"] == "fail" or ing_res["quid_missing_ingredients"] or ing_res["bare_ins_missing_class"] or sweet_miss:
+            warns = []
+            if ing_res["ordering_violations"]:
+                warns.append("; ".join(ing_res["ordering_violations"]))
+            if ing_res["percentage_sum_status"] == "fail":
+                warns.append(f"Declared ingredient % sum is {ing_res['percentage_sum']}% (expected ~100%)")
+            if ing_res["quid_missing_ingredients"]:
+                warns.append(f"QUID % missing for characterizing ingredient(s): {', '.join(ing_res['quid_missing_ingredients'])}")
+            if ing_res["bare_ins_missing_class"]:
+                warns.append(f"INS code(s) without functional class: {', '.join(ing_res['bare_ins_missing_class'])}")
+            if sweet_miss:
+                warns.append(f"Sweetener advisory missing: {', '.join(s['required_warning'] for s in sweet_miss)}")
+            results.append(RuleEvaluation("R-09", "Ingredients & Additive Declarations", "warning", "warning", ing_res["raw_ingredients_text"], "back", None, None, None, None, "; ".join(warns)))
+        else:
+            results.append(RuleEvaluation("R-09", "Ingredients & Additive Declarations", "pass", "pass", ing_res["raw_ingredients_text"], "back", None, None, None, None, f"Parsed {len(ing_res['items'])} ingredient(s); ordering, QUID, and additives verified."))
+
+        # R-10: Nutritional Information & Claims
+        failed_claims = [c for c in nut_res["claims_verified"] if c["status"] == "fail"]
+        unver_claims = [c for c in nut_res["claims_verified"] if c["status"] == "unverified"]
+        if failed_claims or nut_res["arithmetic_errors"]:
+            bad_msgs = [c["detail"] for c in failed_claims] + nut_res["arithmetic_errors"]
+            results.append(RuleEvaluation("R-10", "Nutritional Information & Claims", "fail", "critical", "; ".join(bad_msgs), "back", None, None, None, None, "; ".join(bad_msgs)))
+        elif nut_res["nutrition_exempt"]:
+            results.append(RuleEvaluation("R-10", "Nutritional Information & Claims", "pass", "pass", "Exempt (Tea/Coffee/Spices)", "back", None, None, None, None, "Exempt from Nutrition Facts under FSSAI Reg 5(3) (no health/nutrition claim detected)."))
+        elif nut_res["panel_status"] == "missing":
+            sev = "warning" if is_url_only else "critical"
+            st = "warning" if is_url_only else "fail"
+            msg = "Nutrition table not present in scraped listing — upload back label for audit." if is_url_only else "Missing mandatory Nutritional Information table (FSSAI Reg 5(3))."
+            results.append(RuleEvaluation("R-10", "Nutritional Information & Claims", st, sev, None, None, None, None, None, None, msg))
+        elif nut_res["missing_mandatory_nutrients"] or nut_res["atwater_warning"] or unver_claims:
+            warns = []
+            if nut_res["missing_mandatory_nutrients"]:
+                warns.append(f"Missing core rows: {', '.join(nut_res['missing_mandatory_nutrients'])}")
+            if nut_res["atwater_warning"]:
+                warns.append(nut_res["atwater_warning"])
+            if unver_claims:
+                warns.append(f"Unverified claims: {', '.join(c['claim'] for c in unver_claims)}")
+            results.append(RuleEvaluation("R-10", "Nutritional Information & Claims", "warning", "warning", f"{len(nut_res['metrics'])} metrics checked", "back", None, None, None, None, "; ".join(warns)))
+        else:
+            results.append(RuleEvaluation("R-10", "Nutritional Information & Claims", "pass", "pass", "Core nutrition & claims verified", "back", None, None, None, None, "Reg 5(3) nutrients & Claims 2018 Schedule I thresholds verified."))
+
+        # R-11: Veg / Non-Veg Symbol & Allergens
+        veg_stat = v_sym.get("status", "not_detected")
+        veg_conflicts = [c for c in ing_res["claim_conflicts"] if "vegetarian" in c["claim"].lower()]
+        if veg_conflicts:
+            results.append(RuleEvaluation("R-11", "Veg / Non-Veg Symbol & Allergens", "fail", "critical", veg_stat, "pdp", None, tuple(v_sym["bbox"]) if v_sym.get("bbox") else None, None, None, veg_conflicts[0]["conflict"]))
+        elif veg_stat == "not_detected":
+            sev = "warning" if is_url_only else "critical"
+            st = "warning" if is_url_only else "fail"
+            msg = "Veg/Non-Veg emblem not detected in listing thumbnails — verify package face." if is_url_only else "Missing mandatory Veg / Non-Veg symbol (FSSAI Reg 5(4))."
+            results.append(RuleEvaluation("R-11", "Veg / Non-Veg Symbol & Allergens", st, sev, None, None, None, None, None, None, msg))
+        elif ing_res["missing_allergen_declarations"]:
+            results.append(RuleEvaluation("R-11", "Veg / Non-Veg Symbol & Allergens", "warning", "warning", f"{veg_stat} | Undeclared allergens", "back", None, None, None, None, f"Symbol: {veg_stat}. Potential undeclared allergen(s): {', '.join(ing_res['missing_allergen_declarations'])}."))
+        else:
+            results.append(RuleEvaluation("R-11", "Veg / Non-Veg Symbol & Allergens", "pass", "pass", veg_stat, "pdp", None, tuple(v_sym["bbox"]) if v_sym.get("bbox") else None, None, None, v_sym.get("message", "Veg/Non-Veg & allergen declarations verified.")))
+
+    # Build temporary map for profile extractor & R-12 check (R-05 remains exclusively Mfg Date)
+    rule_map = {r.rule_code: r for r in results}
+    temp_profile_fields, profile_meta = extract_product_profile(
+        full_text=combined_text,
+        product_name=product_name,
+        brand=brand,
+        food_sub_category=sub_cat,
+        regulatory_scope=scope,
+        listing_fields=listing_fields,
+        rule_results_map=rule_map,
+        ingredients_analysis=ing_res,
+        nutrition_analysis=nut_res,
+        veg_symbol_info=v_sym,
+        source_type=source_type,
+    )
+
+    if scope == "food_and_lmpc":
+        lic = profile_meta.get("fssai_license_number")
+        has_batch = bool(profile_meta.get("batch_lot_number"))
+        has_exp = bool(profile_meta.get("expiry_value"))
+        nutra_nc = nut_res.get("nutraceutical_checks") or {}
+        nutra_missing = [k.replace("_", " ") for k, ok in nutra_nc.items() if not ok]
+
+        if not lic and not is_url_only:
+            results.append(RuleEvaluation("R-12", "FSSAI Logo, Licence, Batch & Expiry", "fail", "critical", profile_meta.get("fssai_present") and "Logo without 14-digit No." or None, "back", None, None, None, None, "Missing valid 14-digit FSSAI Licence No. (Reg 5(7))."))
+        elif not lic or not has_batch or not has_exp or nutra_missing:
+            notes_12 = []
+            if not lic:
+                notes_12.append("14-digit FSSAI Licence No. not visible in listing")
+            if not has_batch:
+                notes_12.append("Batch/Lot No. missing")
+            if not has_exp:
+                notes_12.append("Best Before / Use-By / Expiry missing")
+            if nutra_missing:
+                notes_12.append(f"Nutraceutical advisory missing: {', '.join(nutra_missing)}")
+            results.append(RuleEvaluation("R-12", "FSSAI Logo, Licence, Batch & Expiry", "warning", "warning", f"Lic: {lic or '-'} | Batch: {profile_meta.get('batch_lot_number') or '-'}", "back", None, None, None, None, "; ".join(notes_12)))
+        else:
+            results.append(RuleEvaluation("R-12", "FSSAI Logo, Licence, Batch & Expiry", "pass", "pass", f"Lic {lic} | Batch {profile_meta['batch_lot_number']} | {profile_meta['expiry_value']}", "back", None, None, None, None, "14-digit FSSAI Licence, Batch/Lot, and Expiry/Best-Before verified."))
+
     score, overall_status = compute_score_and_status(
         [(r.rule_code, r.severity) for r in results],
         rule_configs,
         avg_conf,
         settings,
     )
+
+    rule_map = {r.rule_code: r for r in results}
+    reg_matrix = evaluate_regulatory_matrix(
+        regulatory_scope=scope,
+        food_sub_category=sub_cat,
+        source_type=source_type,
+        rule_results_map=rule_map,
+        ingredients_analysis=ing_res,
+        nutrition_analysis=nut_res,
+        veg_symbol_info=v_sym,
+        profile_meta=profile_meta,
+    )
+    narratives = build_report_narratives(
+        product_name=product_name or "Packaged Product",
+        regulatory_scope=scope,
+        food_sub_category=sub_cat,
+        compliance_score=score,
+        overall_status=overall_status,
+        ingredients_analysis=ing_res,
+        nutrition_analysis=nut_res,
+        regulatory_matrix=reg_matrix,
+    )
+
+    assessment_payload = {
+        "regulatory_scope": scope,
+        "food_sub_category": sub_cat,
+        "profile": temp_profile_fields,
+        "ingredients": ing_res,
+        "nutrition": nut_res,
+        "regulatory_matrix": reg_matrix,
+        "narratives": narratives,
+        "vision_symbols": v_sym,
+    }
+
     return EvaluationSummary(
         results=results,
         compliance_score=score,
         overall_status=overall_status,
         avg_ocr_confidence=avg_conf,
+        assessment=assessment_payload,
     )

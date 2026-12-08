@@ -13,6 +13,10 @@ DEFAULT_RULES = [
     ("R-06", "Consumer Care Details", 18, 7),
     ("R-07", "Font Size & Readability", 18, 7),
     ("R-08", "PDP Placement Check", 18, 7),
+    ("R-09", "Ingredients & Additive Declarations", 18, 7),
+    ("R-10", "Nutritional Information & Claims", 18, 7),
+    ("R-11", "Veg / Non-Veg Symbol & Allergens", 18, 7),
+    ("R-12", "FSSAI Logo, Licence, Batch & Expiry", 18, 7),
 ]
 
 

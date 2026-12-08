@@ -46,6 +46,130 @@ export interface DeclarationResultItem {
   is_manually_overridden: boolean;
 }
 
+export interface ProductProfileField {
+  index: number;
+  field_key: string;
+  label: string;
+  value: string | null;
+  status: string;
+  source_panel: string;
+  source_image_id: number | null;
+}
+
+export interface IngredientItem {
+  rank: number;
+  raw: string;
+  name: string;
+  percentage: number | null;
+}
+
+export interface AdditiveEntry {
+  ins: string;
+  name: string;
+  type: string;
+  status: string;
+  details?: string;
+}
+
+export interface SweetenerEntry {
+  name: string;
+  ins: string;
+  warning_present: boolean;
+  required_warning: string;
+}
+
+export interface ClaimConflictEntry {
+  claim: string;
+  conflict: string;
+  severity: string;
+}
+
+export interface IngredientAnalysis {
+  raw_ingredients_text: string | null;
+  single_ingredient_exempt: boolean;
+  items: IngredientItem[];
+  ordering_status: string;
+  ordering_violations: string[];
+  percentage_sum: number | null;
+  percentage_sum_status: string;
+  quid_required_ingredients: string[];
+  quid_missing_ingredients: string[];
+  additives_detected: AdditiveEntry[];
+  colours_detected: AdditiveEntry[];
+  sweeteners_detected: SweetenerEntry[];
+  preservatives_detected: AdditiveEntry[];
+  bare_ins_missing_class: string[];
+  inferred_allergens: string[];
+  explicit_allergen_declaration: string | null;
+  missing_allergen_declarations: string[];
+  claim_conflicts: ClaimConflictEntry[];
+}
+
+export interface NutrientMetric {
+  label: string;
+  unit: string;
+  per_100: number | null;
+  per_serve: number | null;
+  derived_from_serve: boolean;
+}
+
+export interface ClaimVerification {
+  claim: string;
+  status: string;
+  threshold: string;
+  measured: string;
+  detail: string;
+}
+
+export interface NutritionAnalysis {
+  panel_status: string;
+  nutrition_exempt: boolean;
+  is_liquid: boolean;
+  derived_from_serve: boolean;
+  serving_size: string | null;
+  servings_per_package: number | null;
+  metrics: Record<string, NutrientMetric>;
+  missing_mandatory_nutrients: string[];
+  arithmetic_errors: string[];
+  atwater_warning: string | null;
+  claims_verified: ClaimVerification[];
+  nutraceutical_checks: Record<string, boolean> | null;
+}
+
+export interface RegulatoryClauseItem {
+  rule_id: string;
+  regulation_name: string;
+  clause_or_schedule: string;
+  effective_date: string;
+  legal_status: "enforceable" | "upcoming_draft" | "superseded";
+  applicable: boolean;
+  exemptions_and_provisos: string;
+  evaluation_status: "pass" | "warning" | "fail" | "exempt" | "informational_only";
+  finding_summary: string;
+}
+
+export interface FoodComplianceAssessment {
+  regulatory_scope: "food_and_lmpc" | "lmpc_only";
+  food_sub_category: string;
+  profile: ProductProfileField[];
+  ingredients: IngredientAnalysis;
+  nutrition: NutritionAnalysis;
+  regulatory_matrix: RegulatoryClauseItem[];
+  narratives: {
+    executive_summary?: string;
+    ingredient_narrative?: string;
+    nutrition_narrative?: string;
+    regulatory_narrative?: string;
+  };
+  vision_symbols: {
+    status: string;
+    confidence: number;
+    bbox: number[] | null;
+    detection_method: string;
+    message: string;
+  };
+}
+
 export interface InspectionDetail {
   id: number;
   reference_code: string;
@@ -66,6 +190,7 @@ export interface InspectionDetail {
   updated_at: string;
   images: InspectionImageItem[];
   results: DeclarationResultItem[];
+  assessment?: FoodComplianceAssessment | null;
 }
 
 export interface InspectionListItem {

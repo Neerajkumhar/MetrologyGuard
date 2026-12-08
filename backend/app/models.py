@@ -102,3 +102,19 @@ class SystemSettings(SQLModel, table=True):
     min_ocr_confidence: float = Field(default=0.65)
     updated_by: Optional[int] = Field(default=None, foreign_key="users.id")
     updated_at: datetime = Field(default_factory=utc_now)
+
+
+class FoodComplianceAssessment(SQLModel, table=True):
+    __tablename__ = "food_compliance_assessments"
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    inspection_id: int = Field(foreign_key="inspections.id", index=True, unique=True)
+    regulatory_scope: str = Field(default="lmpc_only")  # food_and_lmpc | lmpc_only
+    food_sub_category: str = Field(default="non_food_commodity")
+    profile_json: str = Field(default="[]")
+    ingredients_json: str = Field(default="{}")
+    nutrition_json: str = Field(default="{}")
+    regulatory_json: str = Field(default="[]")
+    narratives_json: str = Field(default="{}")
+    vision_symbols_json: str = Field(default="{}")
+    updated_at: datetime = Field(default_factory=utc_now)

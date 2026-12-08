@@ -19,7 +19,7 @@ def test_init_and_seed_idempotent(tmp_path):
         inspections = session.exec(select(Inspection)).all()
 
     assert {u.role for u in users} == {"admin", "inspector"}
-    assert len(rules) == 8  # R-01 .. R-08
+    assert len(rules) == 12  # R-01 .. R-12
     assert len(settings) == 1
     assert settings[0].min_blur_variance == 80.0
     assert settings[0].min_contrast_score == 25.0
