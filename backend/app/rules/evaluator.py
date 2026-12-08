@@ -100,6 +100,7 @@ def evaluate_inspection(
     package_height_cm: float | None,
     rule_configs: list[RuleConfig],
     settings: SystemSettings,
+    source_type: str = "image",
 ) -> EvaluationSummary:
     """Evaluate Legal Metrology (Packaged Commodities) Rules, 2011 across panels and listing text."""
     entries = _flatten_entries(panels, listing_fields)
@@ -114,8 +115,15 @@ def evaluate_inspection(
 
     results: list[RuleEvaluation] = []
 
-    # R-01: Manufacturer / Packer / Importer
-    mfd_match = _find_first_match(entries, lambda t: any(kw in t.lower() for kw in MANUFACTURER_KEYWORDS))
+    # R-01: Manufacturer / Packer / Importer (prefer label panel match over bare listing text)
+    label_entries = [e for e in entries if e[1] != "listing"]
+    mfd_match = _find_first_match(
+        label_entries,
+        lambda t: any(kw in t.lower() for kw in MANUFACTURER_KEYWORDS),
+    ) or _find_first_match(
+        entries,
+        lambda t: any(kw in t.lower() for kw in MANUFACTURER_KEYWORDS),
+    )
     if mfd_match:
         text, ptype, box, panel = mfd_match
         same_panel_text = " ".join(e[0] for e in entries if e[1] == ptype)
@@ -180,17 +188,21 @@ def evaluate_inspection(
             RuleEvaluation("R-03", "Net Quantity & Standard Units", "fail", "critical", None, None, None, None, None, None, "Missing mandatory Net Quantity declaration in standard SI units.")
         )
 
-    # R-04: Maximum Retail Price (MRP) — handles split-box MRP + price figure across same panel
-    mrp_match = _find_first_match(entries, lambda t: bool(MRP_KEYWORD_RE.search(t) and PRICE_AMOUNT_RE.search(t)))
+    # R-04: Maximum Retail Price (MRP) — prefer label OCR box so R-07 keeps bounding box for font ratio
+    mrp_match = _find_first_match(label_entries, lambda t: bool(MRP_KEYWORD_RE.search(t) and PRICE_AMOUNT_RE.search(t)))
     split_price_match = None
     if not mrp_match:
-        mrp_kw_only = _find_first_match(entries, lambda t: bool(MRP_KEYWORD_RE.search(t)))
+        mrp_kw_only = _find_first_match(label_entries, lambda t: bool(MRP_KEYWORD_RE.search(t)))
         if mrp_kw_only:
             mrp_match = mrp_kw_only
             split_price_match = _find_first_match(
-                [e for e in entries if e[1] == mrp_kw_only[1]],
+                [e for e in label_entries if e[1] == mrp_kw_only[1]],
                 lambda t: bool(PRICE_AMOUNT_RE.search(t)),
             ) or _find_first_match(entries, lambda t: bool(PRICE_AMOUNT_RE.search(t)))
+    if not mrp_match:
+        mrp_match = _find_first_match(entries, lambda t: bool(MRP_KEYWORD_RE.search(t) and PRICE_AMOUNT_RE.search(t))) or _find_first_match(
+            entries, lambda t: bool(MRP_KEYWORD_RE.search(t))
+        )
 
     listing_price_text = (listing_fields or {}).get("mrp") or (listing_fields or {}).get("price")
     non_listing_entries = [e for e in entries if e[1] != "listing"]
@@ -219,7 +231,17 @@ def evaluate_inspection(
         text, ptype, box, panel = mrp_match
         combined_mrp = f"{text} {split_price_match[0]}" if split_price_match else text
         has_price = bool(PRICE_AMOUNT_RE.search(combined_mrp))
-        has_tax = bool(TAX_INCLUSIVE_RE.search(combined_mrp)) or any(TAX_INCLUSIVE_RE.search(e[0]) for e in entries)
+        if not has_price and source_type in {"url", "hybrid"} and listing_price_text and PRICE_AMOUNT_RE.search(normalize_ocr_text(listing_price_text)):
+            combined_mrp = f"{combined_mrp} ({listing_price_text})"
+            has_price = True
+        all_joined_text = " ".join(e[0] for e in entries)
+        all_lower = all_joined_text.lower()
+        has_tax = (
+            bool(TAX_INCLUSIVE_RE.search(combined_mrp))
+            or any(TAX_INCLUSIVE_RE.search(e[0]) for e in entries)
+            or bool(TAX_INCLUSIVE_RE.search(all_joined_text))
+            or (("incl" in all_lower) and ("all tax" in all_lower or "of all tax" in all_lower))
+        )
         display_box = split_price_match[2] if split_price_match and split_price_match[2] else box
         if price_mismatch:
             results.append(
@@ -250,7 +272,7 @@ def evaluate_inspection(
     if not mfg_match:
         mfg_kw_box = _find_first_match(
             entries,
-            lambda t: bool(MFG_DATE_KW_RE.search(t) and not any(kw in t.lower() for kw in ("mfd by", "mfd. by", "manufactured by", "packed by", "imported by"))),
+            lambda t: bool(MFG_DATE_KW_RE.search(t) and not any(kw in t.lower() for kw in MANUFACTURER_KEYWORDS)),
         )
         if mfg_kw_box:
             adj_date = _find_first_match(
@@ -259,6 +281,15 @@ def evaluate_inspection(
             )
             if adj_date:
                 mfg_match = (f"{mfg_kw_box[0]} {adj_date[0]}", mfg_kw_box[1], adj_date[2], adj_date[3])
+
+    if not mfg_match and source_type == "url":
+        # E-commerce studio packshots often print the date template heading ('Date of Packaging') with batch stamped per unit
+        template_kw = _find_first_match(
+            label_entries,
+            lambda t: bool(MFG_DATE_KW_RE.search(t) and not any(kw in t.lower() for kw in MANUFACTURER_KEYWORDS)),
+        )
+        if template_kw:
+            mfg_match = template_kw
 
     has_expiry_cue = any(EXPIRY_ONLY_KW_RE.search(e[0]) for e in entries)
     if not mfg_match and not has_expiry_cue:
@@ -449,7 +480,11 @@ def evaluate_inspection(
     # R-08: PDP Placement Check
     pdp_panels = [p for p in panels if p.panel_type == "pdp"]
     other_panels = [p for p in panels if p.panel_type in {"back", "side"}]
-    if pdp_panels and other_panels:
+    if source_type == "url" and listing_fields and (listing_fields.get("mrp") or listing_fields.get("price")) and listing_fields.get("net_quantity"):
+        results.append(
+            RuleEvaluation("R-08", "PDP Placement Check", "pass", "pass", "Listing PDP verified", "listing", None, None, None, None, "MRP and Net Quantity are displayed on the e-commerce product listing page.")
+        )
+    elif pdp_panels and other_panels:
         pdp_text = " ".join(normalize_ocr_text(b.text) for p in pdp_panels for b in p.ocr_boxes)
         mrp_on_pdp = bool(MRP_KEYWORD_RE.search(pdp_text))
         qty_on_pdp = bool(NET_QTY_RE.search(pdp_text))

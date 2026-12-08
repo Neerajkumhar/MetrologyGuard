@@ -238,3 +238,46 @@ def test_url_scraper_flipkart_dedup_across_hosts_and_resolutions():
     assert len(res.downloaded_images) == 2
     assert len([u for u in requested if "same-front" in u]) == 1
     assert len([u for u in requested if "back-pack" in u]) == 1
+
+
+def test_url_scraper_amazon_basis_price_and_detail_bullets():
+    from app.scraper.url_inspector import inspect_product_url
+
+    am_html = """
+    <html>
+      <head><title>Tata Tea Agni 1kg : Amazon.in</title></head>
+      <body>
+        <span class="basisPrice"><span class="a-offscreen">₹340</span></span>
+        <span class="a-price"><span class="a-offscreen">₹313.00</span></span>
+        <div id="detailBullets_feature_div">
+          <ul>
+            <li><span><span>Manufacturer</span><span>: Tata Consumer Products Limited</span></span></li>
+            <li><span><span>Net Quantity</span><span>: 1000.0 Grams</span></span></li>
+            <li><span><span>Generic Name</span><span>: Tea</span></span></li>
+          </ul>
+        </div>
+        <img src="https://m.media-amazon.com/images/I/51icon._SR165,165_.jpg" />
+        <img src="https://m.media-amazon.com/images/G/01/grey-pixel.gif" />
+        <img src="https://m.media-amazon.com/images/I/71front._SL1200_.jpg" />
+      </body>
+    </html>
+    """
+    fake_jpg = b"\xff\xd8\xff\xe0" + b"\x00" * 64
+    requested: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        u = str(request.url)
+        requested.append(u)
+        if ".jpg" in u:
+            return httpx.Response(200, content=fake_jpg, headers={"content-type": "image/jpeg"})
+        return httpx.Response(200, text=am_html, headers={"content-type": "text/html"})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        res = inspect_product_url("https://www.amazon.in/dp/B0C3ZTZJGT", client=client)
+
+    assert res.fetch_status == "ok"
+    assert "340" in res.listing_fields.get("mrp", "")
+    assert res.listing_fields.get("net_quantity") == "1000.0 Grams"
+    assert res.listing_fields.get("generic_name") == "Tea"
+    assert len(res.downloaded_images) == 1
+    assert not any("_SR165" in u or "grey-pixel" in u for u in requested)

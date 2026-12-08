@@ -203,3 +203,41 @@ def test_rules_split_boxes_hindi_units_and_ocr_noise():
     assert noise_map["R-04"].status == "pass"     # MRP ? 5O.OO -> 50.00
     assert noise_map["R-05"].status == "pass"     # O5/2O26 -> 05/2026
 
+
+def test_rules_ecommerce_studio_template_tata_tea_compliant():
+    from app.rules.evaluator import PanelInput, evaluate_inspection
+
+    rules, settings = _default_configs()
+    front_boxes = [OCRBox("TATA TEA AGNI Elaichi Chai", (50, 50, 400, 60), 0.97)]
+    back_boxes = [
+        OCRBox("Mkt by:Tata Consumer Products Limited,1,BishopLefroy oad Kolkata,WestBengal-700020.", (20, 40, 500, 40), 0.93),
+        OCRBox("Date of Packaging", (20, 100, 220, 28), 0.92),
+        OCRBox("UseBy", (20, 140, 100, 24), 0.90),
+        OCRBox("CONSUMERCAREDETAILS: TOLLFREENUMBER:18003451720 EMAIL:care@tataconsumer.com", (20, 180, 500, 30), 0.92),
+        OCRBox("ofall taxes", (110, 200, 140, 30), 0.91),
+        OCRBox("MRP", (20, 230, 80, 60), 0.95),
+        OCRBox("Incl.", (110, 260, 60, 30), 0.91),
+    ]
+    listing = {
+        "mrp": "MRP ₹340",
+        "net_quantity": "1000.0 Grams",
+        "manufacturer": "Tata Consumer Products Limited",
+        "generic_name": "Tea",
+    }
+
+    res = evaluate_inspection(
+        panels=[
+            PanelInput("pdp", 1200, 1200, 1200, 580.0, 58.0, front_boxes),
+            PanelInput("back", 1200, 1200, 1200, 2000.0, 47.0, back_boxes),
+        ],
+        listing_fields=listing,
+        product_name="TATA TEA AGNI Elaichi Chai Cardamom Tea",
+        package_width_cm=None,
+        package_height_cm=None,
+        rule_configs=rules,
+        settings=settings,
+        source_type="url",
+    )
+    assert res.overall_status == "compliant"
+    assert res.compliance_score == 100
+

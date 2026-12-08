@@ -4,13 +4,18 @@ import re
 MANUFACTURER_KEYWORDS = (
     "mfd by",
     "mfd. by",
+    "mfgby",
     "manufactured by",
     "manufacturer",
     "packed by",
     "pkd by",
     "pkd. by",
+    "pkdby",
     "packer",
     "marketed by",
+    "mkt by",
+    "mkt. by",
+    "mktby",
     "mkd by",
     "mkd. by",
     "mktd by",
@@ -37,7 +42,7 @@ ADDRESS_HINT_RE = re.compile(
 # Net Quantity patterns (no trailing \b so Devanagari/Arabic vowel signs match cleanly)
 NET_QTY_RE = re.compile(
     r"(?:net\s*(?:wt\.?|weight|qty\.?|quantity|vol\.?|volume|content)?\s*[:\-]?\s*)?"
-    r"(\d+(?:\.\d+)?)\s*(kg|g|gm|gms|ml|l|ltr|litre|liters|cm|m|nos|units|pcs|n|u|ग्राम|किग्रा|मिली|लीटर|مل|جم|كجم)(?=$|\s|[,.;:)\]/])",
+    r"(\d+(?:\.\d+)?)\s*(kilograms?|grams?|kg|g|gm|gms|millilitres?|milliliters?|ml|litres?|liters?|ltr|l|cm|m|nos|units|pcs|n|u|ग्राम|किग्रा|मिली|लीटर|مل|جم|كجم)(?=$|\s|[,.;:)\]/])",
     re.IGNORECASE,
 )
 NON_STANDARD_UNIT_RE = re.compile(r"\b\d+(?:\.\d+)?\s*(oz|fl\s*oz|lb|lbs|pound|gallon)(?=$|\s|[,.;:)\]/])", re.IGNORECASE)
@@ -59,7 +64,7 @@ TAX_INCLUSIVE_RE = re.compile(
 
 # Mfg / Pkd / Import date vs Expiry / Best Before
 MFG_DATE_KW_RE = re.compile(
-    r"(?:mfg\.?|mfd\.?|pkd\.?|packed|manufactured|imported|date\s*of\s*(?:mfg|packing|import)|निर्माण|पैकिंग|تاريخ\s*الإنتاج)",
+    r"(?:mfg\.?|mfd\.?|pkd\.?|packed|manufactured|imported|date\s*of\s*(?:mfg|packing|packaging|import)|निर्माण|पैकिंग|تاريخ\s*الإنتاج)",
     re.IGNORECASE,
 )
 EXPIRY_ONLY_KW_RE = re.compile(
@@ -96,6 +101,7 @@ def _fix_numeric_token(match: re.Match[str]) -> str:
 def normalize_ocr_text(text: str) -> str:
     """Normalize common OCR artifacts while preserving multilingual scripts."""
     cleaned = text.replace("\u20b9", "₹").replace("Rs:", "Rs. ")
+    cleaned = re.sub(r"(?i)\bofall\b", "of all", cleaned)
     # Convert '?' misread for rupee symbol right before a price figure (e.g. 'MRP ? 50.00')
     cleaned = re.sub(r"(?i)(m\.?\s*r\.?\s*p\.?|price)\s*\?\s*(?=\d)", r"\1 ₹ ", cleaned)
     # Fix O/o -> 0 inside any numeric/date/PIN/currency token that contains at least one digit

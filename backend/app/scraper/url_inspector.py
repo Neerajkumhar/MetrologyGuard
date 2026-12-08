@@ -41,6 +41,7 @@ _SPEC_KEY_MAP = {
     "consumer care": "consumer_care",
     "helpline": "consumer_care",
     "country of origin": "country_of_origin",
+    "generic name": "generic_name",
     "manufacture date": "mfg_date",
     "date of manufacture": "mfg_date",
     "packed on": "mfg_date",
@@ -103,6 +104,8 @@ _NON_PRODUCT_URL_TOKENS = (
     "arrow",
     "loader",
     "placeholder",
+    "grey-pixel",
+    "transparent-pixel",
     "1x1",
 )
 
@@ -113,7 +116,10 @@ _INLINE_CDN_RE = re.compile(
     re.IGNORECASE,
 )
 
-_AMAZON_TINY_THUMB_RE = re.compile(r"\._(?:SX|SY|SS|AC_US|AC_SR)(\d+)(?:_\w+|,[^_]+)*_\.", re.IGNORECASE)
+_AMAZON_TINY_THUMB_RE = re.compile(
+    r"\._(?:SX|SY|SS|US|UL|SR|AC_US|AC_SR|AC_UL|AC_SY)(\d+)(?:[_,][^.]*)?\.",
+    re.IGNORECASE,
+)
 _AMAZON_MOD_RE = re.compile(r"(/images/I/[A-Za-z0-9+%-]+?)(?:\.[^./]+)?\.(jpg|jpeg|png|webp)$", re.IGNORECASE)
 _HIRES_RE = re.compile(r'"hiRes"\s*:\s*"(https?://[^"]+)"', re.IGNORECASE)
 
@@ -147,7 +153,7 @@ def _is_non_product_asset(url: str, alt_text: str = "") -> bool:
     if any(tok in lower_u for tok in _NON_PRODUCT_URL_TOKENS):
         return True
     m_tiny = _AMAZON_TINY_THUMB_RE.search(url)
-    if m_tiny and int(m_tiny.group(1)) < 200:
+    if m_tiny and int(m_tiny.group(1)) < 250:
         return True
     lower_alt = alt_text.strip().lower()
     if lower_alt and any(lower_alt == tok or f"{tok} " in lower_alt or f" {tok}" in lower_alt for tok in _NON_PRODUCT_ALT_TOKENS):
@@ -303,7 +309,16 @@ def inspect_product_url(url: str, client: httpx.Client | None = None) -> Scraped
             curr = offers.get("priceCurrency", "INR")
             listing_fields["mrp"] = f"MRP {curr} {offers['price']}"
 
-        # Parse specification tables and definition lists (prefer richer spec MRP if present)
+        # Extract Amazon basisPrice (M.R.P.) or selling price when JSON-LD omits price
+        basis_el = soup.select_one(".basisPrice .a-offscreen")
+        if basis_el and basis_el.get_text(strip=True):
+            listing_fields["mrp"] = f"MRP {basis_el.get_text(strip=True)}"
+        elif "mrp" not in listing_fields:
+            price_el = soup.select_one(".a-price .a-offscreen")
+            if price_el and price_el.get_text(strip=True):
+                listing_fields["mrp"] = f"MRP {price_el.get_text(strip=True)}"
+
+        # Parse specification tables, definition lists, and Amazon detailBullets lists
         for row in soup.find_all("tr"):
             cells = row.find_all(["th", "td"])
             if len(cells) >= 2:
@@ -324,11 +339,23 @@ def inspect_product_url(url: str, client: httpx.Client | None = None) -> Scraped
                     if mapped not in listing_fields or (mapped == "mrp" and "incl" in v.lower()):
                         listing_fields[mapped] = v
 
+        for li in soup.select("#detailBullets_feature_div li, .detail-bullet-list li"):
+            raw_li = li.get_text(" ", strip=True).replace("\u200e", "").replace("\u200f", "")
+            if ":" not in raw_li:
+                continue
+            k_part, v_part = raw_li.split(":", 1)
+            k = " ".join(k_part.split()).lower().rstrip(":")
+            v = " ".join(v_part.split())
+            mapped = _SPEC_KEY_MAP.get(k)
+            if mapped and v and mapped not in listing_fields:
+                listing_fields[mapped] = v
+
         # Collect up to 25 unique high-res candidate product images (Amazon hiRes, JSON-LD, OG, gallery, script CDN)
         raw_candidates: list[tuple[str, str]] = []
 
-        # 1) Prioritize Amazon colorImages hiRes URLs when present
-        for hires_u in _HIRES_RE.findall(html.replace("\\/", "/")):
+        # 1) Prioritize Amazon colorImages hiRes URLs when present (avoids sponsored/related product ads)
+        hires_matches = _HIRES_RE.findall(html.replace("\\/", "/"))
+        for hires_u in hires_matches:
             raw_candidates.append((hires_u, ""))
 
         ld_images = product_ld.get("image")
@@ -343,26 +370,27 @@ def inspect_product_url(url: str, client: httpx.Client | None = None) -> Scraped
         if og_img and og_img.get("content"):
             raw_candidates.append((og_img["content"], ""))
 
-        for img_tag in soup.find_all(["img", "source"]):
-            alt = str(img_tag.get("alt") or "")
-            for attr in ("data-old-hires", "data-src", "src"):
-                val = img_tag.get(attr)
-                if isinstance(val, str) and val.strip():
-                    raw_candidates.append((val, alt))
-            for s_attr in ("srcset", "data-srcset"):
-                srcset = img_tag.get(s_attr)
-                if isinstance(srcset, str) and srcset.strip():
-                    picked = _pick_srcset_url(srcset)
-                    if picked:
-                        raw_candidates.append((picked, alt))
+        if not hires_matches:
+            for img_tag in soup.find_all(["img", "source"]):
+                alt = str(img_tag.get("alt") or "")
+                for attr in ("data-old-hires", "data-src", "src"):
+                    val = img_tag.get(attr)
+                    if isinstance(val, str) and val.strip():
+                        raw_candidates.append((val, alt))
+                for s_attr in ("srcset", "data-srcset"):
+                    srcset = img_tag.get(s_attr)
+                    if isinstance(srcset, str) and srcset.strip():
+                        picked = _pick_srcset_url(srcset)
+                        if picked:
+                            raw_candidates.append((picked, alt))
 
-        for script_tag in soup.find_all("script"):
-            script_text = script_tag.string or script_tag.get_text() or ""
-            if not script_text:
-                continue
-            for match in _INLINE_CDN_RE.findall(script_text):
-                if any(cdn in match.lower() for cdn in ("flixcart.com/image", "media-amazon.com/images/i", "ssl-images-amazon.com/images/i")):
-                    raw_candidates.append((match, ""))
+            for script_tag in soup.find_all("script"):
+                script_text = script_tag.string or script_tag.get_text() or ""
+                if not script_text:
+                    continue
+                for match in _INLINE_CDN_RE.findall(script_text):
+                    if any(cdn in match.lower() for cdn in ("flixcart.com/image", "media-amazon.com/images/i", "ssl-images-amazon.com/images/i")):
+                        raw_candidates.append((match, ""))
 
         deduped_urls: list[str] = []
         seen_keys: set[str] = set()

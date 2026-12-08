@@ -284,6 +284,7 @@ def _run_pipeline_and_persist(
         package_height_cm=package_height_cm,
         rule_configs=rule_configs,
         settings=settings_row,
+        source_type=source_type,
     )
 
     insp = Inspection(
