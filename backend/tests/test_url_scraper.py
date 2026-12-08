@@ -281,3 +281,30 @@ def test_url_scraper_amazon_basis_price_and_detail_bullets():
     assert res.listing_fields.get("generic_name") == "Tea"
     assert len(res.downloaded_images) == 1
     assert not any("_SR165" in u or "grey-pixel" in u for u in requested)
+
+
+def test_url_scraper_detects_amazon_http200_captcha_and_empty_shell_as_blocked():
+    from app.scraper.url_inspector import inspect_product_url
+
+    captcha_html = """
+    <html>
+      <head><title>Amazon.in</title></head>
+      <body>
+        <!-- To discuss automated access to Amazon data please contact api-services-support@amazon.com -->
+        <h4>Click the button below to continue shopping</h4>
+        <form method="get" action="/errors_page/validateCaptcha">
+          <button type="submit">Continue shopping</button>
+        </form>
+      </body>
+    </html>
+    """
+    with httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(200, text=captcha_html))) as client:
+        res = inspect_product_url("https://www.amazon.in/dp/B0C3ZTZJGT", client=client)
+    assert res.fetch_status == "blocked"
+    assert res.reason
+
+    empty_shell_html = "<html><head><title>Amazon.in</title></head><body><div>Loading...</div></body></html>"
+    with httpx.Client(transport=httpx.MockTransport(lambda req: httpx.Response(200, text=empty_shell_html))) as client:
+        res_empty = inspect_product_url("https://www.amazon.in/dp/B0C3ZTZJGT", client=client)
+    assert res_empty.fetch_status == "blocked"
+

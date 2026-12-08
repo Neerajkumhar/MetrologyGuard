@@ -17,12 +17,26 @@ _BLOCKED_MARKERS = (
     "cf-challenge",
     "verify you are human",
     "captcha",
+    "validatecaptcha",
     "recaptcha",
     "hcaptcha",
     "robot check",
     "automated access",
+    "api-services-support@amazon",
     "access denied",
 )
+
+_GENERIC_SHELL_TITLES = {
+    "amazon.in",
+    "amazon.com",
+    "amazon",
+    "flipkart",
+    "flipkart.com",
+    "access denied",
+    "attention required",
+    "just a moment...",
+    "robot or human?",
+}
 
 _SPEC_KEY_MAP = {
     "manufacturer": "manufacturer",
@@ -202,8 +216,22 @@ def _looks_blocked(status_code: int, html: str) -> bool:
     lower = html.lower()
     if status_code in {401, 503} and any(m in lower for m in _BLOCKED_MARKERS):
         return True
-    # Only classify HTTP 200 as blocked when it looks like a dedicated challenge page, not a full product page
-    if len(html) < 60000 and any(m in lower for m in ("cf-challenge", "verify you are human", "robot check", "just a moment...")):
+    # Only classify HTTP 200 as blocked when it looks like a compact challenge page, not a full product page
+    if len(html) < 60000 and (
+        any(
+            m in lower
+            for m in (
+                "cf-challenge",
+                "verify you are human",
+                "robot check",
+                "just a moment...",
+                "validatecaptcha",
+                "automated access",
+                "api-services-support@amazon",
+            )
+        )
+        or ("continue shopping" in lower and "captcha" in lower)
+    ):
         return True
     return False
 
@@ -419,6 +447,14 @@ def inspect_product_url(url: str, client: httpx.Client | None = None) -> Scraped
                 continue
 
         downloaded = _deduplicate_downloaded_images(downloaded)
+
+        title_norm = (product_name or "").strip().lower()
+        if not downloaded and not listing_fields and (not title_norm or title_norm in _GENERIC_SHELL_TITLES):
+            return ScrapedListing(
+                fetch_status="blocked",
+                reason="Storefront returned an empty or anti-bot shell page without product details or images. Use screenshot/text fallback.",
+                url=str(resp.url),
+            )
 
         return ScrapedListing(
             fetch_status="ok",
