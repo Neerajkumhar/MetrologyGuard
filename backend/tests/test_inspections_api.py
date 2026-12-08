@@ -44,6 +44,15 @@ def test_scan_blocked_url_hybrid_verify_rbac_and_corrupt_upload(temp_db, monkeyp
         client = TestClient(app)
         assert client.get("/").status_code == 200
         assert client.get("/api/health").status_code == 200
+        preflight = client.options(
+            "/api/auth/login",
+            headers={
+                "Origin": "http://10.235.113.173:3000",
+                "Access-Control-Request-Method": "POST",
+            },
+        )
+        assert preflight.status_code == 200
+        assert preflight.headers.get("access-control-allow-origin") == "http://10.235.113.173:3000"
 
         # Login as primary inspector and admin
         r_insp = client.post("/api/auth/login", json={"email": "inspector@complilens.local", "password": "inspector123"})

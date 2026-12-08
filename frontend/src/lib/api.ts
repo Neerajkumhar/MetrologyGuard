@@ -1,4 +1,10 @@
-export const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000";
+export function getApiBase(): string {
+  if (process.env.NEXT_PUBLIC_API_URL) return process.env.NEXT_PUBLIC_API_URL;
+  if (typeof window !== "undefined") {
+    return `${window.location.protocol}//${window.location.hostname}:8000`;
+  }
+  return "http://127.0.0.1:8000";
+}
 
 export interface UserPublic {
   id: number;
@@ -84,7 +90,7 @@ export function getToken(): string | null {
 export function mediaUrl(path: string | null | undefined): string {
   if (!path) return "";
   if (path.startsWith("http")) return path;
-  return `${API_BASE}${path}`;
+  return `${getApiBase()}${path}`;
 }
 
 export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -96,7 +102,7 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
   if (!(init.body instanceof FormData) && !headers.has("Content-Type") && init.body) {
     headers.set("Content-Type", "application/json");
   }
-  const resp = await fetch(`${API_BASE}${path}`, { ...init, headers });
+  const resp = await fetch(`${getApiBase()}${path}`, { ...init, headers });
   if (!resp.ok) {
     let msg = `Request failed (${resp.status})`;
     try {
@@ -112,7 +118,7 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
 
 export async function downloadFile(path: string, filename: string): Promise<void> {
   const token = getToken();
-  const resp = await fetch(`${API_BASE}${path}`, {
+  const resp = await fetch(`${getApiBase()}${path}`, {
     headers: token ? { Authorization: `Bearer ${token}` } : {},
   });
   if (!resp.ok) throw new Error(`Download failed (${resp.status})`);
