@@ -1,0 +1,433 @@
+from dataclasses import dataclass
+from typing import Optional
+from app.models import RuleConfig, SystemSettings
+from app.ocr.types import OCRBox
+from app.rules.keywords import (
+    CONSUMER_CARE_KW_RE,
+    DATE_VALUE_RE,
+    EXPIRY_ONLY_KW_RE,
+    MANUFACTURER_KEYWORDS,
+    MFG_DATE_KW_RE,
+    MRP_KEYWORD_RE,
+    NET_QTY_RE,
+    NON_STANDARD_UNIT_RE,
+    PHONE_OR_EMAIL_RE,
+    PIN_CODE_RE,
+    PRICE_AMOUNT_RE,
+    TAX_INCLUSIVE_RE,
+    normalize_ocr_text,
+    schedule_ii_min_font_mm,
+)
+from app.rules.scoring import compute_score_and_status
+
+
+@dataclass
+class PanelInput:
+    """Preprocessed image + OCR output for one package face or listing image."""
+
+    panel_type: str  # pdp | back | side | screenshot | evidence
+    image_width: int
+    image_height: int
+    pdp_pixel_height: int
+    blur_score: float
+    contrast_score: float
+    ocr_boxes: list[OCRBox]
+    is_web_thumbnail: bool = False
+
+
+@dataclass
+class RuleEvaluation:
+    rule_code: str
+    rule_name: str
+    status: str  # pass | warning | fail
+    severity: str  # pass | warning | critical
+    extracted_value: Optional[str]
+    source_panel: Optional[str]
+    bbox: Optional[tuple[int, int, int, int]]
+    estimated_font_mm: Optional[float]
+    relative_font_pct: Optional[float]
+    message: str
+
+
+@dataclass
+class EvaluationSummary:
+    results: list[RuleEvaluation]
+    compliance_score: int
+    overall_status: str
+    avg_ocr_confidence: float
+
+
+def _flatten_entries(
+    panels: list[PanelInput],
+    listing_fields: dict[str, str] | None,
+) -> list[tuple[str, str, Optional[OCRBox], PanelInput | None]]:
+    """Return normalized text lines with source panel and optional OCRBox."""
+    entries: list[tuple[str, str, Optional[OCRBox], PanelInput | None]] = []
+    for panel in panels:
+        for box in panel.ocr_boxes:
+            entries.append((normalize_ocr_text(box.text), panel.panel_type, box, panel))
+    if listing_fields:
+        for key, val in listing_fields.items():
+            if val:
+                entries.append((normalize_ocr_text(f"{key}: {val}"), "listing", None, None))
+    return entries
+
+
+def _find_first_match(entries, predicate):
+    for text, panel_type, box, panel in entries:
+        if predicate(text):
+            return text, panel_type, box, panel
+    return None
+
+
+def _bbox_list(box: Optional[OCRBox]) -> Optional[tuple[int, int, int, int]]:
+    return box.bbox if box else None
+
+
+def evaluate_inspection(
+    panels: list[PanelInput],
+    listing_fields: dict[str, str] | None,
+    product_name: str | None,
+    package_width_cm: float | None,
+    package_height_cm: float | None,
+    rule_configs: list[RuleConfig],
+    settings: SystemSettings,
+) -> EvaluationSummary:
+    """Evaluate Legal Metrology (Packaged Commodities) Rules, 2011 across panels and listing text."""
+    entries = _flatten_entries(panels, listing_fields)
+
+    all_conf = [b.confidence for p in panels for b in p.ocr_boxes]
+    if all_conf:
+        avg_conf = round(sum(all_conf) / len(all_conf), 4)
+    elif listing_fields:
+        avg_conf = 0.90
+    else:
+        avg_conf = 0.0
+
+    results: list[RuleEvaluation] = []
+
+    # R-01: Manufacturer / Packer / Importer
+    mfd_match = _find_first_match(entries, lambda t: any(kw in t.lower() for kw in MANUFACTURER_KEYWORDS))
+    if mfd_match:
+        text, ptype, box, _ = mfd_match
+        if PIN_CODE_RE.search(text) or len(text) >= 18:
+            results.append(
+                RuleEvaluation("R-01", "Manufacturer / Packer / Importer", "pass", "pass", text, ptype, _bbox_list(box), None, None, "Manufacturer/packer/importer and address detected.")
+            )
+        else:
+            results.append(
+                RuleEvaluation("R-01", "Manufacturer / Packer / Importer", "warning", "warning", text, ptype, _bbox_list(box), None, None, "Manufacturer keyword found, but address/PIN code appears incomplete.")
+            )
+    else:
+        results.append(
+            RuleEvaluation("R-01", "Manufacturer / Packer / Importer", "fail", "critical", None, None, None, None, None, "Missing mandatory manufacturer, packer, or importer name and address.")
+        )
+
+    # R-02: Generic / Common Name
+    generic_match = _find_first_match(
+        entries,
+        lambda t: (
+            len(t) >= 3
+            and not MRP_KEYWORD_RE.search(t)
+            and not NET_QTY_RE.search(t)
+            and not MFG_DATE_KW_RE.search(t)
+            and not CONSUMER_CARE_KW_RE.search(t)
+        ),
+    )
+    if generic_match or (product_name and len(product_name.strip()) >= 3):
+        val = generic_match[0] if generic_match else product_name.strip()
+        ptype = generic_match[1] if generic_match else "metadata"
+        box = generic_match[2] if generic_match else None
+        results.append(
+            RuleEvaluation("R-02", "Generic / Common Name", "pass", "pass", val, ptype, _bbox_list(box), None, None, "Generic/common commodity name detected.")
+        )
+    else:
+        results.append(
+            RuleEvaluation("R-02", "Generic / Common Name", "warning", "warning", None, None, None, None, None, "Could not verify generic/common commodity name on label.")
+        )
+
+    # R-03: Net Quantity & Standard Units
+    qty_match = _find_first_match(entries, lambda t: bool(NET_QTY_RE.search(t)))
+    non_std_match = _find_first_match(entries, lambda t: bool(NON_STANDARD_UNIT_RE.search(t)))
+    if qty_match:
+        text, ptype, box, _ = qty_match
+        results.append(
+            RuleEvaluation("R-03", "Net Quantity & Standard Units", "pass", "pass", text, ptype, _bbox_list(box), None, None, "Net quantity declared in standard prescribed metric/count unit.")
+        )
+    elif non_std_match:
+        text, ptype, box, _ = non_std_match
+        results.append(
+            RuleEvaluation("R-03", "Net Quantity & Standard Units", "fail", "critical", text, ptype, _bbox_list(box), None, None, "Non-standard unit (oz/lb) found without mandatory metric equivalent.")
+        )
+    else:
+        results.append(
+            RuleEvaluation("R-03", "Net Quantity & Standard Units", "fail", "critical", None, None, None, None, None, "Missing mandatory Net Quantity declaration in standard SI units.")
+        )
+
+    # R-04: Maximum Retail Price (MRP)
+    mrp_match = _find_first_match(entries, lambda t: bool(MRP_KEYWORD_RE.search(t) and PRICE_AMOUNT_RE.search(t)))
+    if not mrp_match:
+        mrp_match = _find_first_match(entries, lambda t: bool(MRP_KEYWORD_RE.search(t)))
+
+    listing_price_text = (listing_fields or {}).get("mrp") or (listing_fields or {}).get("price")
+    ocr_price_match = _find_first_match(
+        [e for e in entries if e[1] != "listing"],
+        lambda t: bool(MRP_KEYWORD_RE.search(t) and PRICE_AMOUNT_RE.search(t)),
+    )
+
+    price_mismatch = False
+    if listing_price_text and ocr_price_match:
+        m_list = PRICE_AMOUNT_RE.search(listing_price_text)
+        m_ocr = PRICE_AMOUNT_RE.search(ocr_price_match[0])
+        if m_list and m_ocr:
+            v1 = next((g for g in m_list.groups() if g), None)
+            v2 = next((g for g in m_ocr.groups() if g), None)
+            if v1 and v2 and float(v1.replace(",", ".")) != float(v2.replace(",", ".")):
+                price_mismatch = True
+
+    if mrp_match:
+        text, ptype, box, _ = mrp_match
+        has_price = bool(PRICE_AMOUNT_RE.search(text))
+        has_tax = bool(TAX_INCLUSIVE_RE.search(text)) or any(
+            TAX_INCLUSIVE_RE.search(e[0]) for e in entries
+        )
+        if price_mismatch:
+            results.append(
+                RuleEvaluation("R-04", "Maximum Retail Price (MRP)", "fail", "critical", text, ptype, _bbox_list(box), None, None, "Mismatch between e-commerce listing price and printed package MRP.")
+            )
+        elif has_price and has_tax:
+            results.append(
+                RuleEvaluation("R-04", "Maximum Retail Price (MRP)", "pass", "pass", text, ptype, _bbox_list(box), None, None, "MRP with currency and tax-inclusive clause detected.")
+            )
+        elif has_price:
+            results.append(
+                RuleEvaluation("R-04", "Maximum Retail Price (MRP)", "warning", "warning", text, ptype, _bbox_list(box), None, None, "MRP amount found, but 'Incl. of all taxes' phrase was not detected.")
+            )
+        else:
+            results.append(
+                RuleEvaluation("R-04", "Maximum Retail Price (MRP)", "fail", "critical", text, ptype, _bbox_list(box), None, None, "MRP label found without a readable price figure.")
+            )
+    else:
+        results.append(
+            RuleEvaluation("R-04", "Maximum Retail Price (MRP)", "fail", "critical", None, None, None, None, None, "Missing mandatory Maximum Retail Price (MRP) declaration.")
+        )
+
+    # R-05: Month & Year of Manufacture / Packing / Import (distinct from expiry-only)
+    mfg_match = _find_first_match(
+        entries,
+        lambda t: bool(MFG_DATE_KW_RE.search(t) and DATE_VALUE_RE.search(t)),
+    )
+    if not mfg_match:
+        mfg_match = _find_first_match(
+            entries,
+            lambda t: bool(DATE_VALUE_RE.search(t) and not EXPIRY_ONLY_KW_RE.search(t)),
+        )
+    exp_only_match = _find_first_match(
+        entries,
+        lambda t: bool(EXPIRY_ONLY_KW_RE.search(t) and DATE_VALUE_RE.search(t) and not MFG_DATE_KW_RE.search(t)),
+    )
+    if mfg_match:
+        text, ptype, box, _ = mfg_match
+        results.append(
+            RuleEvaluation("R-05", "Month & Year of Mfg / Pkg / Import", "pass", "pass", text, ptype, _bbox_list(box), None, None, "Manufacture/packing/import month & year detected.")
+        )
+    elif exp_only_match:
+        text, ptype, box, _ = exp_only_match
+        results.append(
+            RuleEvaluation("R-05", "Month & Year of Mfg / Pkg / Import", "fail", "critical", text, ptype, _bbox_list(box), None, None, "Only expiry/best-before date found; mandatory Mfg/Pkd month & year missing.")
+        )
+    else:
+        results.append(
+            RuleEvaluation("R-05", "Month & Year of Mfg / Pkg / Import", "fail", "critical", None, None, None, None, None, "Missing mandatory month and year of manufacture, packing, or import.")
+        )
+
+    # R-06: Consumer Care Details
+    cc_match = _find_first_match(entries, lambda t: bool(CONSUMER_CARE_KW_RE.search(t) or PHONE_OR_EMAIL_RE.search(t)))
+    if cc_match:
+        text, ptype, box, _ = cc_match
+        has_contact = bool(PHONE_OR_EMAIL_RE.search(text)) or any(PHONE_OR_EMAIL_RE.search(e[0]) for e in entries)
+        if has_contact:
+            results.append(
+                RuleEvaluation("R-06", "Consumer Care Details", "pass", "pass", text, ptype, _bbox_list(box), None, None, "Consumer care contact (phone/email) detected.")
+            )
+        else:
+            results.append(
+                RuleEvaluation("R-06", "Consumer Care Details", "warning", "warning", text, ptype, _bbox_list(box), None, None, "Consumer care heading detected, but phone/email contact appears incomplete.")
+            )
+    else:
+        results.append(
+            RuleEvaluation("R-06", "Consumer Care Details", "fail", "critical", None, None, None, None, None, "Missing mandatory consumer care contact details.")
+        )
+
+    # R-07: Font Size & Readability (targets MRP and Net Quantity boxes + image quality)
+    non_thumb_panels = [p for p in panels if not p.is_web_thumbnail and p.panel_type != "evidence"]
+    if panels and not non_thumb_panels:
+        results.append(
+            RuleEvaluation(
+                "R-07",
+                "Font Size & Readability",
+                "pass",
+                "pass",
+                "N/A - web thumbnail",
+                "pdp",
+                None,
+                None,
+                None,
+                "N/A - web thumbnail (<500px); upload full-resolution label photo for font-size verification.",
+            )
+        )
+    elif not non_thumb_panels and listing_fields:
+        results.append(
+            RuleEvaluation("R-07", "Font Size & Readability", "pass", "pass", "Listing text", "listing", None, None, None, "Evaluated from listing text.")
+        )
+    else:
+        target_candidates: list[tuple[OCRBox, PanelInput]] = []
+        for candidate in (mrp_match, qty_match):
+            if candidate and candidate[2] is not None and candidate[3] is not None and not candidate[3].is_web_thumbnail:
+                target_candidates.append((candidate[2], candidate[3]))
+
+        min_ratio_pct: Optional[float] = None
+        min_font_mm: Optional[float] = None
+        target_box: Optional[OCRBox] = None
+        target_panel: Optional[PanelInput] = None
+        for box, panel in target_candidates:
+            denom = max(1, panel.pdp_pixel_height or panel.image_height)
+            ratio = round((box.bbox[3] / float(denom)) * 100.0, 2)
+            if min_ratio_pct is None or ratio < min_ratio_pct:
+                min_ratio_pct = ratio
+                target_box = box
+                target_panel = panel
+            if package_width_cm and package_height_cm and package_width_cm > 0 and package_height_cm > 0:
+                mm_val = round((box.bbox[3] / float(denom)) * (package_height_cm * 10.0), 2)
+                if min_font_mm is None or mm_val < min_font_mm:
+                    min_font_mm = mm_val
+
+        blur_low = any(p.blur_score < settings.min_blur_variance for p in non_thumb_panels)
+        contrast_low = any(p.contrast_score < settings.min_contrast_score for p in non_thumb_panels)
+
+        if min_font_mm is not None and package_width_cm and package_height_cm:
+            req_mm = schedule_ii_min_font_mm(package_width_cm * package_height_cm)
+            if min_font_mm < req_mm:
+                results.append(
+                    RuleEvaluation(
+                        "R-07",
+                        "Font Size & Readability",
+                        "fail",
+                        "critical",
+                        f"{min_font_mm} mm (min {req_mm} mm)",
+                        target_panel.panel_type if target_panel else None,
+                        _bbox_list(target_box),
+                        min_font_mm,
+                        min_ratio_pct,
+                        f"Calibrated numeral height ({min_font_mm} mm) is below Rule 7 Schedule II minimum ({req_mm} mm).",
+                    )
+                )
+            elif blur_low or contrast_low:
+                results.append(
+                    RuleEvaluation(
+                        "R-07",
+                        "Font Size & Readability",
+                        "warning",
+                        "warning",
+                        f"{min_font_mm} mm / low clarity",
+                        target_panel.panel_type if target_panel else None,
+                        _bbox_list(target_box),
+                        min_font_mm,
+                        min_ratio_pct,
+                        "Font height meets Schedule II, but image blur or contrast is below threshold.",
+                    )
+                )
+            else:
+                results.append(
+                    RuleEvaluation(
+                        "R-07",
+                        "Font Size & Readability",
+                        "pass",
+                        "pass",
+                        f"{min_font_mm} mm ({min_ratio_pct}%)",
+                        target_panel.panel_type if target_panel else None,
+                        _bbox_list(target_box),
+                        min_font_mm,
+                        min_ratio_pct,
+                        f"Calibrated font height ({min_font_mm} mm >= {req_mm} mm) and readability pass.",
+                    )
+                )
+        else:
+            ratio_low = min_ratio_pct is not None and min_ratio_pct < settings.min_font_ratio_pct
+            if blur_low or contrast_low or ratio_low or min_ratio_pct is None:
+                reasons = []
+                if blur_low:
+                    reasons.append("low image sharpness")
+                if contrast_low:
+                    reasons.append("low contrast")
+                if ratio_low:
+                    reasons.append(f"relative font ratio {min_ratio_pct}% < {settings.min_font_ratio_pct}%")
+                if min_ratio_pct is None and not reasons:
+                    reasons.append("MRP/Net Qty bounding box unavailable for height ratio")
+                results.append(
+                    RuleEvaluation(
+                        "R-07",
+                        "Font Size & Readability",
+                        "warning",
+                        "warning",
+                        f"Ratio {min_ratio_pct}%" if min_ratio_pct is not None else "Unverified",
+                        target_panel.panel_type if target_panel else None,
+                        _bbox_list(target_box),
+                        None,
+                        min_ratio_pct,
+                        f"Needs review: {', '.join(reasons)}. Enter package dimensions for exact mm verification.",
+                    )
+                )
+            else:
+                results.append(
+                    RuleEvaluation(
+                        "R-07",
+                        "Font Size & Readability",
+                        "pass",
+                        "pass",
+                        f"Ratio {min_ratio_pct}%",
+                        target_panel.panel_type if target_panel else None,
+                        _bbox_list(target_box),
+                        None,
+                        min_ratio_pct,
+                        f"Sharpness, contrast, and relative font ratio ({min_ratio_pct}%) pass.",
+                    )
+                )
+
+    # R-08: PDP Placement Check
+    pdp_panels = [p for p in panels if p.panel_type == "pdp"]
+    other_panels = [p for p in panels if p.panel_type in {"back", "side"}]
+    if pdp_panels and other_panels:
+        pdp_text = " ".join(normalize_ocr_text(b.text) for p in pdp_panels for b in p.ocr_boxes)
+        mrp_on_pdp = bool(MRP_KEYWORD_RE.search(pdp_text))
+        qty_on_pdp = bool(NET_QTY_RE.search(pdp_text))
+        if mrp_on_pdp and qty_on_pdp:
+            results.append(
+                RuleEvaluation("R-08", "PDP Placement Check", "pass", "pass", "PDP verified", "pdp", None, None, None, "MRP and Net Quantity are present on the Principal Display Panel.")
+            )
+        else:
+            missing = []
+            if not mrp_on_pdp:
+                missing.append("MRP")
+            if not qty_on_pdp:
+                missing.append("Net Quantity")
+            results.append(
+                RuleEvaluation("R-08", "PDP Placement Check", "warning", "warning", f"Missing on PDP: {', '.join(missing)}", "pdp", None, None, None, f"{', '.join(missing)} not detected on PDP image; verify front-panel placement.")
+            )
+    else:
+        results.append(
+            RuleEvaluation("R-08", "PDP Placement Check", "pass", "pass", "Single-panel / listing", panels[0].panel_type if panels else "listing", None, None, None, "Primary view evaluated.")
+        )
+
+    score, overall_status = compute_score_and_status(
+        [(r.rule_code, r.severity) for r in results],
+        rule_configs,
+        avg_conf,
+        settings,
+    )
+    return EvaluationSummary(
+        results=results,
+        compliance_score=score,
+        overall_status=overall_status,
+        avg_ocr_confidence=avg_conf,
+    )
