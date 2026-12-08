@@ -258,6 +258,7 @@ def test_scan_blocked_url_hybrid_verify_rbac_and_corrupt_upload(temp_db, monkeyp
                     ("front.png", _img_w(800, 600)),
                     ("veg_dot_badge.png", _img_w(100, 100)),
                     ("corrupt.png", b"not-an-image"),
+                    ("front_angle2.png", _img_w(820, 600)),
                     ("back_pack.png", _img_w(900, 600)),
                 ],
             ),
@@ -271,9 +272,10 @@ def test_scan_blocked_url_hybrid_verify_rbac_and_corrupt_upload(temp_db, monkeyp
         fk_body = fk_scan.json()
         assert fk_body["fetch_status"] == "ok"
         panel_types_saved = [img["panel_type"] for img in fk_body["images"]]
-        assert "pdp" in panel_types_saved
-        assert "back" in panel_types_saved
-        assert len([p for p in panel_types_saved if p in {"pdp", "back"}]) == 2
+        assert set(panel_types_saved) == {"pdp", "back"}
+        assert len(panel_types_saved) == 3
+        assert panel_types_saved.count("pdp") == 2
+        assert panel_types_saved.count("back") == 1
         res_by_code = {r["rule_code"]: r for r in fk_body["results"]}
         assert res_by_code["R-01"]["status"] == "pass"
         assert res_by_code["R-03"]["status"] == "pass"

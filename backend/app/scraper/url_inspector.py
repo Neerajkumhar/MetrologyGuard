@@ -89,15 +89,13 @@ _NON_PRODUCT_URL_TOKENS = (
     ".svg",
     ".gif",
     "veg-icon",
-    "non-veg",
-    "nonveg",
-    "fssai",
+    "non-veg-icon",
+    "fssai-badge",
     "assured",
     "favicon",
     "sprite",
     "/promos/",
     "/fk-cp-zion/",
-    "badge",
     "arrow",
     "loader",
     "placeholder",
@@ -287,17 +285,18 @@ def inspect_product_url(url: str, client: httpx.Client | None = None) -> Scraped
         if og_img and og_img.get("content"):
             raw_candidates.append((og_img["content"], ""))
 
-        for img_tag in soup.find_all("img"):
+        for img_tag in soup.find_all(["img", "source"]):
             alt = str(img_tag.get("alt") or "")
             for attr in ("data-old-hires", "data-src", "src"):
                 val = img_tag.get(attr)
                 if isinstance(val, str) and val.strip():
                     raw_candidates.append((val, alt))
-            srcset = img_tag.get("srcset")
-            if isinstance(srcset, str) and srcset.strip():
-                picked = _pick_srcset_url(srcset)
-                if picked:
-                    raw_candidates.append((picked, alt))
+            for s_attr in ("srcset", "data-srcset"):
+                srcset = img_tag.get(s_attr)
+                if isinstance(srcset, str) and srcset.strip():
+                    picked = _pick_srcset_url(srcset)
+                    if picked:
+                        raw_candidates.append((picked, alt))
 
         for script_tag in soup.find_all("script"):
             script_text = script_tag.string or script_tag.get_text() or ""
@@ -318,7 +317,7 @@ def inspect_product_url(url: str, client: httpx.Client | None = None) -> Scraped
                 continue
             seen_paths.add(canon_path)
             deduped_urls.append(abs_u)
-            if len(deduped_urls) >= 15:
+            if len(deduped_urls) >= 25:
                 break
 
         downloaded: list[tuple[str, bytes]] = []

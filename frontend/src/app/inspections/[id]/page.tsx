@@ -167,7 +167,7 @@ export default function InspectionDetailPage() {
                         i === activeImgIdx ? "bg-slate-900 text-white border-slate-900" : "bg-white text-slate-600"
                       }`}
                     >
-                      {img.panel_type.toUpperCase()} #{i + 1}
+                      {img.panel_type === "pdp" ? "FRONT" : img.panel_type.toUpperCase()} #{i + 1}
                     </button>
                   ))}
                 </div>

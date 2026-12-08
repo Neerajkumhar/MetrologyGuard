@@ -247,42 +247,34 @@ def _run_pipeline_and_persist(
 
     if auto_classify_panels and panel_inputs:
         scored: list[tuple[PanelInput, int]] = []
-        filtered_panel_inputs: list[PanelInput] = []
         for p_in in panel_inputs:
             rec_idx = p_in.image_id or 0
-            fname, _pt, raw_bytes, thumb_flag, prep, ocr_res = preprocessed_records[rec_idx]
+            _fn, _pt, _rb, _tf, _pr, ocr_res = preprocessed_records[rec_idx]
             b_score = _score_back_of_pack(ocr_res.full_text)
-            # Small sparse graphic/badge with no declarations -> treat as evidence badge, not label panel
-            if max(p_in.image_width, p_in.image_height) < 350 and len(p_in.ocr_boxes) <= 2 and b_score == 0:
-                preprocessed_records[rec_idx] = (fname, "evidence", raw_bytes, thumb_flag, None, None)
-                continue
             scored.append((p_in, b_score))
 
         if scored:
-            pdp_assigned = False
+            min_score = min(s for _, s in scored)
+            has_pdp = False
             for p_in, b_score in scored:
                 rec_idx = p_in.image_id or 0
                 fname, _pt, raw_bytes, thumb_flag, prep, ocr_res = preprocessed_records[rec_idx]
-                if len(scored) > 1 and (b_score >= 4 or (b_score >= 2 and pdp_assigned)):
+                # Classify every image strictly as Front ('pdp') or Back ('back')
+                if len(scored) > 1 and (b_score >= 2 or (b_score >= 1 and b_score > min_score)):
                     new_type = "back"
-                elif not pdp_assigned:
-                    new_type = "pdp"
-                    pdp_assigned = True
                 else:
-                    new_type = "back" if b_score >= 1 else "side"
+                    new_type = "pdp"
+                    has_pdp = True
                 p_in.panel_type = new_type
                 preprocessed_records[rec_idx] = (fname, new_type, raw_bytes, thumb_flag, prep, ocr_res)
-                filtered_panel_inputs.append(p_in)
 
-            # Ensure at least one panel is tagged 'pdp' if all had high declaration scores
-            if not pdp_assigned and filtered_panel_inputs:
-                first = filtered_panel_inputs[0]
-                first.panel_type = "pdp"
-                r_idx = first.image_id or 0
+            # Guarantee at least one Front ('pdp') panel when multiple images exist
+            if not has_pdp:
+                lowest_p_in, _ = min(scored, key=lambda pair: pair[1])
+                lowest_p_in.panel_type = "pdp"
+                r_idx = lowest_p_in.image_id or 0
                 fn, _pt, rb, tf, pr, oc = preprocessed_records[r_idx]
                 preprocessed_records[r_idx] = (fn, "pdp", rb, tf, pr, oc)
-
-        panel_inputs = filtered_panel_inputs
 
     summary = evaluate_inspection(
         panels=panel_inputs,
