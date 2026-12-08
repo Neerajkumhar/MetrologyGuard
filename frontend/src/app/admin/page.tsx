@@ -82,12 +82,33 @@ export default function AdminPage() {
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!settings) return;
-    const updated = await apiFetch<SysSettings>("/api/admin/settings", {
-      method: "PATCH",
-      body: JSON.stringify(settings),
-    });
-    setSettings(updated);
-    setMsg("Global readability thresholds updated.");
+    try {
+      const updated = await apiFetch<SysSettings>("/api/admin/settings", {
+        method: "PATCH",
+        body: JSON.stringify(settings),
+      });
+      setSettings(updated);
+      setMsg("Global readability thresholds updated.");
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : "Failed to save settings");
+    }
+  };
+
+  const handleSaveRule = async (r: RuleCfg) => {
+    try {
+      await apiFetch(`/api/admin/rules/${r.rule_code}`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          weight_critical: r.weight_critical,
+          weight_warning: r.weight_warning,
+          is_enabled: r.is_enabled,
+        }),
+      });
+      setMsg(`Saved ${r.rule_code} weights.`);
+      loadAll();
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : "Failed to update rule");
+    }
   };
 
   return (
@@ -129,11 +150,15 @@ export default function AdminPage() {
                 <button
                   type="button"
                   onClick={async () => {
-                    await apiFetch(`/api/admin/users/${u.id}`, {
-                      method: "PATCH",
-                      body: JSON.stringify({ is_active: !u.is_active }),
-                    });
-                    loadAll();
+                    try {
+                      await apiFetch(`/api/admin/users/${u.id}`, {
+                        method: "PATCH",
+                        body: JSON.stringify({ is_active: !u.is_active }),
+                      });
+                      loadAll();
+                    } catch (err) {
+                      setMsg(err instanceof Error ? err.message : "Failed to update user");
+                    }
                   }}
                   className={`px-2.5 py-1 rounded text-xs font-semibold ${
                     u.is_active ? "bg-emerald-50 text-emerald-700" : "bg-slate-100 text-slate-500"
@@ -204,23 +229,52 @@ export default function AdminPage() {
           <div className="bg-white p-5 rounded-xl border border-slate-200 shadow-sm space-y-3">
             <h2 className="text-base font-semibold">Rule Penalty Weights</h2>
             <div className="divide-y divide-slate-100 text-xs">
-              {rules.map((r) => (
-                <div key={r.rule_code} className="py-2 flex items-center justify-between gap-2">
-                  <div className="font-medium">
+              {rules.map((r, idx) => (
+                <div key={r.rule_code} className="py-2 flex flex-wrap items-center justify-between gap-2">
+                  <div className="font-medium min-w-[180px]">
                     {r.rule_code} — {r.rule_name}
                   </div>
                   <div className="flex items-center gap-2">
-                    <span>Crit: -{r.weight_critical}</span>
-                    <span>Warn: -{r.weight_warning}</span>
+                    <label className="flex items-center gap-1">
+                      <span>Crit:</span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={100}
+                        value={r.weight_critical}
+                        onChange={(e) => {
+                          const next = [...rules];
+                          next[idx] = { ...r, weight_critical: Number(e.target.value) };
+                          setRules(next);
+                        }}
+                        className="w-12 px-1.5 py-0.5 rounded border border-slate-300"
+                      />
+                    </label>
+                    <label className="flex items-center gap-1">
+                      <span>Warn:</span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={100}
+                        value={r.weight_warning}
+                        onChange={(e) => {
+                          const next = [...rules];
+                          next[idx] = { ...r, weight_warning: Number(e.target.value) };
+                          setRules(next);
+                        }}
+                        className="w-12 px-1.5 py-0.5 rounded border border-slate-300"
+                      />
+                    </label>
                     <button
                       type="button"
-                      onClick={async () => {
-                        await apiFetch(`/api/admin/rules/${r.rule_code}`, {
-                          method: "PATCH",
-                          body: JSON.stringify({ is_enabled: !r.is_enabled }),
-                        });
-                        loadAll();
-                      }}
+                      onClick={() => handleSaveRule(r)}
+                      className="px-2 py-0.5 rounded bg-slate-900 text-white font-semibold"
+                    >
+                      Save
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleSaveRule({ ...r, is_enabled: !r.is_enabled })}
                       className={`px-2 py-0.5 rounded font-semibold ${
                         r.is_enabled ? "bg-emerald-50 text-emerald-700" : "bg-slate-100 text-slate-500"
                       }`}

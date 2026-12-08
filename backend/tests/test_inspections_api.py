@@ -166,5 +166,47 @@ def test_scan_blocked_url_hybrid_verify_rbac_and_corrupt_upload(temp_db, monkeyp
         )
         assert blank_res.status_code == 201
         assert blank_res.json()["status"] == "non_compliant"
+
+        # 10) Corrupt evidence upload inside scan-images -> 400; 0-byte scan-hybrid -> 400
+        bad_ev = client.post(
+            "/api/inspections/scan-images",
+            files=[
+                ("files", ("front.png", _png_bytes(), "image/png")),
+                ("files", ("bad_ev.png", b"corrupt", "image/png")),
+            ],
+            data={"panel_types": "pdp,evidence", "product_name": "Test"},
+            headers=insp_headers,
+        )
+        assert bad_ev.status_code == 400
+
+        empty_hyb = client.post(
+            "/api/inspections/scan-hybrid",
+            files=[("files", ("empty.png", b"", "image/png"))],
+            data={"source_url": "https://blocked.example.com/p/1", "pasted_text": "   "},
+            headers=insp_headers,
+        )
+        assert empty_hyb.status_code == 400
+
+        # 11) Verify on blank scan preserves avg_conf=0.0 (needs_review, not compliant) and rejects invalid severity
+        blank_id = blank_res.json()["id"]
+        bad_sev = client.patch(
+            f"/api/inspections/{blank_id}/verify",
+            json={"overrides": [{"rule_code": "R-04", "status": "pass", "severity": "bogus"}]},
+            headers=insp_headers,
+        )
+        assert bad_sev.status_code == 422
+
+        # 12) Admin can update another inspector's inspection; negative dimensions rejected (400)
+        neg_dim = client.patch(
+            f"/api/inspections/{insp_id}/verify",
+            json={"package_width_cm": -5.0},
+            headers=adm_headers,
+        )
+        assert neg_dim.status_code == 422
+        assert client.patch(
+            f"/api/inspections/{insp_id}/verify",
+            json={"inspector_notes": "Admin checked"},
+            headers=adm_headers,
+        ).status_code == 200
     finally:
         set_ocr_manager(None)

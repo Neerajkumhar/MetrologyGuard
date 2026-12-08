@@ -56,16 +56,35 @@ def test_url_scraper_jsonld_blocked_and_timeout():
     assert res_blk.fetch_status == "blocked"
     assert res_blk.downloaded_images == []
 
-    # 3) TimeoutException -> graceful error without raising
+    # 3) TimeoutException -> fetch_status == "blocked" gracefully without raising
     def handler_timeout(request: httpx.Request) -> httpx.Response:
         raise httpx.TimeoutException("timed out", request=request)
 
     with httpx.Client(transport=httpx.MockTransport(handler_timeout)) as client:
         res_to = inspect_product_url("https://shop.example.com/item/slow", client=client)
 
-    assert res_to.fetch_status == "error"
+    assert res_to.fetch_status == "blocked"
     assert res_to.downloaded_images == []
 
-    # 4) SSRF guard rejects private localhost URLs
+    # 4) SSRF guard rejects private localhost URLs and redirects to private IPs
     res_local = inspect_product_url("http://127.0.0.1:8000/secret")
     assert res_local.fetch_status == "error"
+
+    def handler_redirect_ssrf(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(302, headers={"Location": "http://127.0.0.1:8000/admin"})
+
+    with httpx.Client(transport=httpx.MockTransport(handler_redirect_ssrf)) as client:
+        res_redir = inspect_product_url("https://shop.example.com/redir", client=client)
+    assert res_redir.fetch_status == "error"
+
+    # 5) HTTP 200 product page mentioning recaptcha in footer must NOT false-block
+    html_footer_captcha = html_ok.replace("</body>", "<footer>protected by recaptcha</footer></body>")
+
+    def handler_footer(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith(".png"):
+            return httpx.Response(200, content=fake_png, headers={"content-type": "image/png"})
+        return httpx.Response(200, text=html_footer_captcha, headers={"content-type": "text/html"})
+
+    with httpx.Client(transport=httpx.MockTransport(handler_footer)) as client:
+        res_ok_footer = inspect_product_url("https://shop.example.com/item/footer", client=client)
+    assert res_ok_footer.fetch_status == "ok"

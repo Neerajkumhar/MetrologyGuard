@@ -146,3 +146,60 @@ def test_rules_compliant_missing_mrp_expiry_multilingual_thumbnail_and_pdp():
     )
     r08 = next(r for r in res7.results if r.rule_code == "R-08")
     assert r08.severity == "warning"
+
+
+def test_rules_split_boxes_hindi_units_and_ocr_noise():
+    from app.rules.evaluator import PanelInput, evaluate_inspection
+
+    rules, settings = _default_configs()
+
+    # Split-box expiry-only ("Best Before" + "12/2027" in separate boxes) MUST fail R-05
+    split_expiry_boxes = [
+        OCRBox("Mfd. by: Sunrise Foods, Jaipur 3O2OO1", (10, 10, 400, 28), 0.92),
+        OCRBox("Roasted Nuts", (10, 40, 200, 24), 0.92),
+        OCRBox("500 किग्रा", (10, 70, 180, 28), 0.91, "hi"),
+        OCRBox("MRP (Incl. of all taxes)", (10, 100, 280, 28), 0.92),
+        OCRBox("₹ 1,299.00", (10, 130, 180, 28), 0.92),
+        OCRBox("Best Before", (10, 160, 140, 24), 0.90),
+        OCRBox("12/2027", (160, 160, 120, 24), 0.90),
+        OCRBox("Consumer Care: 1800-11-2233", (10, 200, 280, 24), 0.90),
+    ]
+    res = evaluate_inspection(
+        panels=[PanelInput("pdp", 1000, 1000, 1000, 140.0, 40.0, split_expiry_boxes)],
+        listing_fields={"mrp": "MRP INR 999"},  # mismatch vs 1,299.00
+        product_name="Roasted Nuts",
+        package_width_cm=None,
+        package_height_cm=None,
+        rule_configs=rules,
+        settings=settings,
+    )
+    res_map = {r.rule_code: r for r in res.results}
+    assert res_map["R-01"].status == "pass"  # Mfd. by + 3O2OO1 -> 302001 normalized!
+    assert res_map["R-03"].status == "pass"  # Hindi 500 किग्रा without \b bug!
+    assert res_map["R-04"].severity == "critical"  # Split-box MRP detected 1,299.00 and flagged mismatch vs 999!
+    assert res_map["R-05"].severity == "critical"  # Split-box Best Before + 12/2027 failed R-05!
+
+    # Split-box MRP without mismatch + O-in-date noise ("Pkd: O5/2O26") + trivial R-01 ("Manufactured by AB")
+    noise_boxes = [
+        OCRBox("Manufactured by AB", (10, 10, 220, 24), 0.90),  # trivial, no address/PIN
+        OCRBox("Masala Mix", (10, 40, 200, 24), 0.90),
+        OCRBox("200 मिली", (10, 70, 180, 28), 0.90, "hi"),
+        OCRBox("MRP ? 5O.OO Incl. of all taxes", (10, 100, 320, 28), 0.90),
+        OCRBox("Pkd: O5/2O26", (10, 140, 180, 24), 0.90),
+        OCRBox("Customer Care: 1800-22-1100", (10, 180, 260, 24), 0.90),
+    ]
+    res_noise = evaluate_inspection(
+        panels=[PanelInput("pdp", 1000, 1000, 1000, 140.0, 40.0, noise_boxes)],
+        listing_fields=None,
+        product_name="Masala Mix",
+        package_width_cm=None,
+        package_height_cm=None,
+        rule_configs=rules,
+        settings=settings,
+    )
+    noise_map = {r.rule_code: r for r in res_noise.results}
+    assert noise_map["R-01"].status == "warning"  # missing address/PIN
+    assert noise_map["R-03"].status == "pass"     # 200 मिली
+    assert noise_map["R-04"].status == "pass"     # MRP ? 5O.OO -> 50.00
+    assert noise_map["R-05"].status == "pass"     # O5/2O26 -> 05/2026
+

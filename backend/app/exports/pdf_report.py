@@ -1,5 +1,6 @@
 from io import BytesIO
 import json
+from xml.sax.saxutils import escape
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import getSampleStyleSheet
@@ -13,8 +14,13 @@ from app.storage import StorageBackend
 def _pdf_safe(text: str | None) -> str:
     if not text:
         return "-"
+    normalized = text.replace("\u20b9", "Rs. ").replace("₹", "Rs. ")
     # ReportLab built-in Helvetica supports Latin-1; replace unsupported glyphs safely
-    return text.encode("latin-1", errors="replace").decode("latin-1")
+    return normalized.encode("latin-1", errors="replace").decode("latin-1")
+
+
+def _pdf_para(text: str | None, style) -> Paragraph:
+    return Paragraph(escape(_pdf_safe(text)), style)
 
 
 def generate_pdf_report(
@@ -71,12 +77,12 @@ def generate_pdf_report(
         val = r.verified_value or r.extracted_value or "-"
         rule_rows.append(
             [
-                Paragraph(_pdf_safe(r.rule_code), styles["Normal"]),
-                Paragraph(_pdf_safe(r.rule_name), styles["Normal"]),
-                Paragraph(_pdf_safe(r.status.upper()), styles["Normal"]),
-                Paragraph(_pdf_safe(r.severity.upper()), styles["Normal"]),
-                Paragraph(_pdf_safe(val[:80]), styles["Normal"]),
-                Paragraph(_pdf_safe(r.message[:110]), styles["Normal"]),
+                _pdf_para(r.rule_code, styles["Normal"]),
+                _pdf_para(r.rule_name, styles["Normal"]),
+                _pdf_para(r.status.upper(), styles["Normal"]),
+                _pdf_para(r.severity.upper(), styles["Normal"]),
+                _pdf_para(val[:80], styles["Normal"]),
+                _pdf_para(r.message[:110], styles["Normal"]),
             ]
         )
     rule_table = Table(rule_rows, colWidths=[16 * mm, 36 * mm, 18 * mm, 20 * mm, 42 * mm, 46 * mm], repeatRows=1)
@@ -139,7 +145,7 @@ def generate_pdf_report(
 
     if inspection.inspector_notes:
         story.append(Paragraph("Inspector Remarks", styles["Heading3"]))
-        story.append(Paragraph(_pdf_safe(inspection.inspector_notes), styles["Normal"]))
+        story.append(_pdf_para(inspection.inspector_notes, styles["Normal"]))
 
     doc.build(story)
     return buf.getvalue()

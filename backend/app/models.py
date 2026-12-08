@@ -71,6 +71,7 @@ class DeclarationResult(SQLModel, table=True):
     extracted_value: Optional[str] = None
     verified_value: Optional[str] = None
     source_panel: Optional[str] = None
+    source_image_id: Optional[int] = None
     bbox_json: Optional[str] = None
     estimated_font_mm: Optional[float] = None
     relative_font_pct: Optional[float] = None

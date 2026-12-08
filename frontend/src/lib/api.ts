@@ -32,6 +32,7 @@ export interface DeclarationResultItem {
   extracted_value: string | null;
   verified_value: string | null;
   source_panel: string | null;
+  source_image_id: number | null;
   bbox: [number, number, number, number] | null;
   estimated_font_mm: number | null;
   relative_font_pct: number | null;

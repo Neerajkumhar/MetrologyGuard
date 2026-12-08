@@ -87,10 +87,32 @@ def _is_safe_public_url(url: str, resolve_dns: bool = True) -> tuple[bool, str]:
 def _looks_blocked(status_code: int, html: str) -> bool:
     if status_code in {403, 429}:
         return True
-    lower = html[:8000].lower()
-    if status_code == 503 and any(m in lower for m in _BLOCKED_MARKERS):
+    lower = html.lower()
+    if status_code in {401, 503} and any(m in lower for m in _BLOCKED_MARKERS):
         return True
-    return any(m in lower for m in _BLOCKED_MARKERS)
+    # Only classify HTTP 200 as blocked when it looks like a dedicated challenge page, not a full product page
+    if len(html) < 60000 and any(m in lower for m in ("cf-challenge", "verify you are human", "robot check", "just a moment...")):
+        return True
+    return False
+
+
+def _get_with_safe_redirects(
+    http: httpx.Client,
+    start_url: str,
+    resolve_dns: bool,
+    max_hops: int = 5,
+) -> httpx.Response:
+    current = start_url
+    for _ in range(max_hops + 1):
+        safe, err = _is_safe_public_url(current, resolve_dns=resolve_dns)
+        if not safe:
+            raise ValueError(err)
+        resp = http.get(current, follow_redirects=False)
+        if resp.status_code in {301, 302, 303, 307, 308} and resp.headers.get("location"):
+            current = urljoin(current, resp.headers["location"])
+            continue
+        return resp
+    raise ValueError("Too many redirects")
 
 
 def _extract_json_ld_product(html: str, base_url: str) -> dict:
@@ -129,9 +151,12 @@ def inspect_product_url(url: str, client: httpx.Client | None = None) -> Scraped
     }
 
     owns_client = client is None
-    http = client or httpx.Client(timeout=15.0, follow_redirects=True, headers=headers)
+    http = client or httpx.Client(timeout=15.0, follow_redirects=False, headers=headers)
     try:
-        resp = http.get(url)
+        try:
+            resp = _get_with_safe_redirects(http, url, resolve_dns=(client is None))
+        except ValueError as ssrf_err:
+            return ScrapedListing(fetch_status="error", reason=str(ssrf_err), url=url)
         html = resp.text or ""
         if _looks_blocked(resp.status_code, html):
             return ScrapedListing(
@@ -172,15 +197,16 @@ def inspect_product_url(url: str, client: httpx.Client | None = None) -> Scraped
             curr = offers.get("priceCurrency", "INR")
             listing_fields["mrp"] = f"MRP {curr} {offers['price']}"
 
-        # Parse specification tables and definition lists
+        # Parse specification tables and definition lists (prefer richer spec MRP if present)
         for row in soup.find_all("tr"):
             cells = row.find_all(["th", "td"])
             if len(cells) >= 2:
                 k = " ".join(cells[0].get_text(" ", strip=True).split()).lower().rstrip(":")
                 v = " ".join(cells[1].get_text(" ", strip=True).split())
                 mapped = _SPEC_KEY_MAP.get(k)
-                if mapped and v and mapped not in listing_fields:
-                    listing_fields[mapped] = v
+                if mapped and v:
+                    if mapped not in listing_fields or (mapped == "mrp" and "incl" in v.lower()):
+                        listing_fields[mapped] = v
 
         for dt in soup.find_all("dt"):
             dd = dt.find_next_sibling("dd")
@@ -188,8 +214,9 @@ def inspect_product_url(url: str, client: httpx.Client | None = None) -> Scraped
                 k = " ".join(dt.get_text(" ", strip=True).split()).lower().rstrip(":")
                 v = " ".join(dd.get_text(" ", strip=True).split())
                 mapped = _SPEC_KEY_MAP.get(k)
-                if mapped and v and mapped not in listing_fields:
-                    listing_fields[mapped] = v
+                if mapped and v:
+                    if mapped not in listing_fields or (mapped == "mrp" and "incl" in v.lower()):
+                        listing_fields[mapped] = v
 
         # Collect up to 5 candidate product images
         image_urls: list[str] = []
@@ -213,14 +240,11 @@ def inspect_product_url(url: str, client: httpx.Client | None = None) -> Scraped
 
         downloaded: list[tuple[str, bytes]] = []
         for idx, img_url in enumerate(deduped_urls):
-            ok_img, _ = _is_safe_public_url(img_url, resolve_dns=(client is None))
-            if not ok_img:
-                continue
             try:
-                img_resp = http.get(img_url)
+                img_resp = _get_with_safe_redirects(http, img_url, resolve_dns=(client is None))
                 if img_resp.status_code == 200 and img_resp.content:
                     downloaded.append((f"url_image_{idx + 1}.png", img_resp.content))
-            except httpx.HTTPError:
+            except (httpx.HTTPError, ValueError):
                 continue
 
         return ScrapedListing(
@@ -233,7 +257,11 @@ def inspect_product_url(url: str, client: httpx.Client | None = None) -> Scraped
             downloaded_images=downloaded,
         )
     except httpx.TimeoutException:
-        return ScrapedListing(fetch_status="error", reason="Request timed out while fetching product URL.", url=url)
+        return ScrapedListing(
+            fetch_status="blocked",
+            reason="Request timed out while fetching product URL. Use screenshot/text fallback.",
+            url=url,
+        )
     except httpx.HTTPError as exc:
         return ScrapedListing(fetch_status="error", reason=f"HTTP error: {exc}", url=url)
     finally:

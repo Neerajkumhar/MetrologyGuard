@@ -131,7 +131,7 @@ export default function InspectionDetailPage() {
         <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={() => downloadFile(`/api/inspections/${id}/export?format=pdf`, `${data.reference_code}.pdf`)}
+            onClick={() => downloadFile(`/api/inspections/${id}/export?format=pdf`, `${data.reference_code}.pdf`).catch((e) => setError(e.message))}
             className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold"
           >
             <FileText className="w-4 h-4" />
@@ -139,7 +139,7 @@ export default function InspectionDetailPage() {
           </button>
           <button
             type="button"
-            onClick={() => downloadFile(`/api/inspections/${id}/export?format=docx`, `${data.reference_code}.docx`)}
+            onClick={() => downloadFile(`/api/inspections/${id}/export?format=docx`, `${data.reference_code}.docx`).catch((e) => setError(e.message))}
             className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold"
           >
             <FileSpreadsheet className="w-4 h-4" />
@@ -265,6 +265,7 @@ export default function InspectionDetailPage() {
                   <input
                     type="number"
                     step="0.1"
+                    min="0.1"
                     value={widthCm}
                     onChange={(e) => setWidthCm(e.target.value)}
                     className="w-full px-3 py-1.5 rounded border border-slate-300 text-sm"
@@ -275,6 +276,7 @@ export default function InspectionDetailPage() {
                   <input
                     type="number"
                     step="0.1"
+                    min="0.1"
                     value={heightCm}
                     onChange={(e) => setHeightCm(e.target.value)}
                     className="w-full px-3 py-1.5 rounded border border-slate-300 text-sm"
@@ -327,7 +329,11 @@ export default function InspectionDetailPage() {
                 <label className="block text-xs font-medium text-slate-600 mb-1">Status</label>
                 <select
                   value={overrideStatus}
-                  onChange={(e) => setOverrideStatus(e.target.value)}
+                  onChange={(e) => {
+                    const st = e.target.value;
+                    setOverrideStatus(st);
+                    setOverrideSeverity(st === "pass" ? "pass" : st === "warning" ? "warning" : "critical");
+                  }}
                   className="w-full px-3 py-2 rounded border border-slate-300 text-sm bg-white"
                 >
                   <option value="pass">PASS</option>
@@ -339,7 +345,11 @@ export default function InspectionDetailPage() {
                 <label className="block text-xs font-medium text-slate-600 mb-1">Severity</label>
                 <select
                   value={overrideSeverity}
-                  onChange={(e) => setOverrideSeverity(e.target.value)}
+                  onChange={(e) => {
+                    const sev = e.target.value;
+                    setOverrideSeverity(sev);
+                    setOverrideStatus(sev === "pass" ? "pass" : sev === "warning" ? "warning" : "fail");
+                  }}
                   className="w-full px-3 py-2 rounded border border-slate-300 text-sm bg-white"
                 >
                   <option value="pass">PASS</option>

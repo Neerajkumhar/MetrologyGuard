@@ -77,7 +77,7 @@ class EasyOCRProvider:
             lang_list,
             gpu=False,
             model_storage_directory=str(model_dir),
-            download_enabled=True,
+            download_enabled=False,
             verbose=False,
         )
 
@@ -188,18 +188,37 @@ class OCRManager:
 
     def extract(self, image_bgr: np.ndarray, language_override: str | None = None) -> OCRResult:
         """Auto-detect script (unless overridden) and extract normalized OCR boxes."""
-        if language_override and language_override.lower() != "auto":
-            target_langs = [language_override.lower()]
+        auto_mode = not language_override or language_override.lower() == "auto"
+        if not auto_mode:
+            target_langs = [language_override.lower()]  # type: ignore[union-attr]
         else:
             target_langs = self._detector.detect_scripts(image_bgr)
 
         primary = target_langs[0] if target_langs else "en"
-        boxes = self._get_provider(primary).run(image_bgr)
+        boxes = list(self._get_provider(primary).run(image_bgr))
 
-        if boxes and (not language_override or language_override.lower() == "auto"):
+        # On auto-detect, if primary script yields empty/low-confidence on a non-blank image, probe multilingual packs
+        if auto_mode and image_bgr.size > 0 and float(np.std(image_bgr)) > 5.0:
+            primary_conf = (sum(b.confidence for b in boxes) / len(boxes)) if boxes else 0.0
+            if not boxes or primary_conf < 0.65:
+                for probe_lang in ("hi", "arabic", "ch", "latin"):
+                    if probe_lang == primary:
+                        continue
+                    try:
+                        probe_boxes = self._get_provider(probe_lang).run(image_bgr)
+                    except Exception:
+                        continue
+                    probe_conf = (sum(b.confidence for b in probe_boxes) / len(probe_boxes)) if probe_boxes else 0.0
+                    if probe_boxes and (not boxes or probe_conf > primary_conf):
+                        boxes = probe_boxes
+                        primary = probe_lang
+                        primary_conf = probe_conf
+                        if probe_conf >= 0.65:
+                            break
+
+        if boxes and auto_mode:
             joined = " ".join(b.text for b in boxes)
             detected = detect_scripts_from_text(joined)
-            # Ensure detected primary script is included
             if primary not in detected:
                 detected.insert(0, primary)
         else:

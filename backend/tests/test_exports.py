@@ -30,12 +30,12 @@ def test_pdf_docx_and_csv_generation(tmp_path):
         reference_code="CL-2026-9001",
         inspector_id=1,
         source_type="image",
-        product_name="Test Spice Jar",
-        brand="SpiceCo",
+        product_name="A & B Spice <Special> ₹199",
+        brand="SpiceCo & Sons",
         category="Food & Beverage",
         compliance_score=82,
         status="non_compliant",
-        inspector_notes="Checked at retail counter.",
+        inspector_notes="Price <200 & valid > check.",
     )
     images = [
         InspectionImage(
@@ -63,9 +63,9 @@ def test_pdf_docx_and_csv_generation(tmp_path):
             rule_name="Maximum Retail Price (MRP)",
             status="fail",
             severity="critical",
-            extracted_value=None,
+            extracted_value="₹ 50 & <tag>",
             source_panel="pdp",
-            message="Missing mandatory MRP declaration.",
+            message="Missing mandatory MRP <50g & >10g declaration.",
         ),
         DeclarationResult(
             id=2,

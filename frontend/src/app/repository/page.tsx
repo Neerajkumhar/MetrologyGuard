@@ -15,7 +15,11 @@ export default function RepositoryPage() {
   const [status, setStatus] = useState("");
   const [sourceType, setSourceType] = useState("");
   const [ruleCode, setRuleCode] = useState("");
+  const [language, setLanguage] = useState("");
+  const [dateFrom, setDateFrom] = useState("");
+  const [dateTo, setDateTo] = useState("");
   const [mineOnly, setMineOnly] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   const buildQuery = () => {
     const params = new URLSearchParams();
@@ -23,6 +27,9 @@ export default function RepositoryPage() {
     if (status) params.set("status", status);
     if (sourceType) params.set("source_type", sourceType);
     if (ruleCode) params.set("rule_code", ruleCode);
+    if (language) params.set("language", language);
+    if (dateFrom) params.set("date_from", dateFrom);
+    if (dateTo) params.set("date_to", dateTo);
     if (mineOnly) params.set("mine_only", "true");
     return params.toString();
   };
@@ -30,14 +37,15 @@ export default function RepositoryPage() {
   useEffect(() => {
     if (!user) return;
     const qs = buildQuery();
+    setError(null);
     apiFetch<{ total: number; items: InspectionListItem[] }>(`/api/inspections?${qs}`)
       .then((res) => {
         setItems(res.items);
         setTotal(res.total);
       })
-      .catch(() => {});
+      .catch((e) => setError(e instanceof Error ? e.message : "Failed to load repository"));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [user, q, status, sourceType, ruleCode, mineOnly]);
+  }, [user, q, status, sourceType, ruleCode, language, dateFrom, dateTo, mineOnly]);
 
   if (loading || !user) return null;
 
@@ -50,7 +58,7 @@ export default function RepositoryPage() {
         </div>
         <button
           type="button"
-          onClick={() => downloadFile(`/api/inspections/export/csv?${buildQuery()}`, "complilens-inspections.csv")}
+          onClick={() => downloadFile(`/api/inspections/export/csv?${buildQuery()}`, "complilens-inspections.csv").catch((e) => setError(e.message))}
           className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold"
         >
           <Download className="w-4 h-4" />
@@ -58,7 +66,9 @@ export default function RepositoryPage() {
         </button>
       </div>
 
-      <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+      {error && <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-rose-700 text-sm">{error}</div>}
+
+      <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-7 gap-3">
         <div className="relative lg:col-span-2">
           <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
           <input
@@ -81,6 +91,18 @@ export default function RepositoryPage() {
           <option value="url">E-Commerce URL</option>
           <option value="hybrid">Hybrid Fallback</option>
         </select>
+        <select value={language} onChange={(e) => setLanguage(e.target.value)} className="px-3 py-2 rounded-lg border border-slate-300 text-sm bg-white">
+          <option value="">All Scripts</option>
+          <option value="en">English</option>
+          <option value="latin">Latin / EU</option>
+          <option value="hi">Hindi</option>
+          <option value="arabic">Arabic</option>
+          <option value="ch">Chinese</option>
+        </select>
+        <div className="flex items-center gap-1">
+          <input type="date" value={dateFrom} onChange={(e) => setDateFrom(e.target.value)} className="w-full px-2 py-2 rounded-lg border border-slate-300 text-xs bg-white" title="From Date" />
+          <input type="date" value={dateTo} onChange={(e) => setDateTo(e.target.value)} className="w-full px-2 py-2 rounded-lg border border-slate-300 text-xs bg-white" title="To Date" />
+        </div>
         <div className="flex items-center justify-between gap-2">
           <select value={ruleCode} onChange={(e) => setRuleCode(e.target.value)} className="flex-1 px-2 py-2 rounded-lg border border-slate-300 text-sm bg-white">
             <option value="">Any Rule</option>

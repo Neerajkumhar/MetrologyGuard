@@ -76,13 +76,16 @@ def preprocess_image(
     if decoded is None or decoded.size == 0:
         raise ValueError("Invalid or corrupt image")
 
+    raw_h, raw_w = decoded.shape[:2]
     original = _resize_to_max_edge(decoded, max_edge=2000)
     height, width = original.shape[:2]
+    scale_y = height / float(max(1, raw_h))
     gray = cv2.cvtColor(original, cv2.COLOR_BGR2GRAY)
 
     if crop_box is not None:
         _, _, _, ch = crop_box
-        pdp_height = max(1, min(height, int(ch)))
+        scaled_ch = int(round(ch * scale_y))
+        pdp_height = max(1, min(height, scaled_ch))
     else:
         pdp_height = _detect_pdp_height(gray)
 

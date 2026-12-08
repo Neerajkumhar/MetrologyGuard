@@ -12,10 +12,13 @@ export function BBoxCanvas({
 }) {
   const [showOverlay, setShowOverlay] = useState(true);
   const [mode, setMode] = useState<"rules" | "ocr">("rules");
+  const [hoveredTip, setHoveredTip] = useState<string | null>(null);
 
   const imgW = image.image_width || 800;
   const imgH = image.image_height || 600;
-  const ruleBoxes = results.filter((r) => r.bbox && r.source_panel === image.panel_type);
+  const ruleBoxes = results.filter(
+    (r) => r.bbox && (r.source_image_id != null ? r.source_image_id === image.id : r.source_panel === image.panel_type)
+  );
 
   return (
     <div className="space-y-3">
@@ -68,16 +71,18 @@ export function BBoxCanvas({
         {showOverlay && (
           <svg
             viewBox={`0 0 ${imgW} ${imgH}`}
-            className="absolute inset-0 w-full h-full pointer-events-none"
+            className="absolute inset-0 w-full h-full"
             preserveAspectRatio="none"
           >
             {mode === "rules"
               ? ruleBoxes.map((r) => {
                   const [x, y, w, h] = r.bbox!;
                   const stroke = r.severity === "pass" ? "#22c55e" : r.severity === "warning" ? "#f59e0b" : "#ef4444";
+                  const tip = `${r.rule_code} (${r.severity.toUpperCase()}): ${r.verified_value || r.extracted_value || r.message}`;
                   return (
-                    <g key={r.id}>
-                      <rect x={x} y={y} width={w} height={h} fill="transparent" stroke={stroke} strokeWidth={4} />
+                    <g key={r.id} className="cursor-pointer" onMouseEnter={() => setHoveredTip(tip)} onMouseLeave={() => setHoveredTip(null)}>
+                      <title>{tip}</title>
+                      <rect x={x} y={y} width={w} height={h} fill="rgba(255,255,255,0.04)" stroke={stroke} strokeWidth={4} />
                       <rect x={x} y={Math.max(0, y - 22)} width={Math.max(60, r.rule_code.length * 14)} height={22} fill={stroke} />
                       <text x={x + 6} y={Math.max(15, y - 6)} fill="#ffffff" fontSize="14" fontWeight="bold">
                         {r.rule_code}
@@ -87,8 +92,10 @@ export function BBoxCanvas({
                 })
               : image.ocr_boxes.map((b, idx) => {
                   const [x, y, w, h] = b.bbox;
+                  const tip = `[${b.script.toUpperCase()} • ${(b.confidence * 100).toFixed(0)}%] ${b.text}`;
                   return (
-                    <g key={idx}>
+                    <g key={idx} className="cursor-pointer" onMouseEnter={() => setHoveredTip(tip)} onMouseLeave={() => setHoveredTip(null)}>
+                      <title>{tip}</title>
                       <rect x={x} y={y} width={w} height={h} fill="rgba(14,165,233,0.12)" stroke="#0ea5e9" strokeWidth={2} />
                     </g>
                   );
@@ -96,6 +103,11 @@ export function BBoxCanvas({
           </svg>
         )}
       </div>
+      {hoveredTip && (
+        <div className="text-xs bg-slate-900 text-white px-3 py-1.5 rounded border border-slate-700 truncate">
+          {hoveredTip}
+        </div>
+      )}
 
       <div className="grid grid-cols-3 gap-2 text-xs text-slate-600 bg-slate-50 p-2.5 rounded border border-slate-200">
         <div>

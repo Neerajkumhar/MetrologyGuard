@@ -1,10 +1,10 @@
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 import json
-from typing import Optional
+from typing import Literal, Optional
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile, status
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlmodel import Session, select
 
 from app.auth import ensure_owner_or_admin, get_current_user
@@ -16,7 +16,7 @@ from app.models import DeclarationResult, Inspection, InspectionImage, RuleConfi
 from app.ocr.engine import get_ocr_manager
 from app.ocr.types import OCRBox
 from app.rules.evaluator import PanelInput, evaluate_inspection
-from app.rules.keywords import schedule_ii_min_font_mm
+from app.rules.keywords import MRP_KEYWORD_RE, PRICE_AMOUNT_RE, schedule_ii_min_font_mm
 from app.rules.scoring import recompute_from_declarations
 from app.scraper.url_inspector import inspect_product_url
 from app.storage import get_storage
@@ -35,8 +35,8 @@ class ScanUrlRequest(BaseModel):
 
 class DeclarationOverrideItem(BaseModel):
     rule_code: str
-    status: Optional[str] = None  # pass | warning | fail
-    severity: Optional[str] = None  # pass | warning | critical
+    status: Optional[Literal["pass", "warning", "fail"]] = None
+    severity: Optional[Literal["pass", "warning", "critical"]] = None
     verified_value: Optional[str] = None
 
 
@@ -44,8 +44,8 @@ class VerifyInspectionRequest(BaseModel):
     product_name: Optional[str] = None
     brand: Optional[str] = None
     category: Optional[str] = None
-    package_width_cm: Optional[float] = None
-    package_height_cm: Optional[float] = None
+    package_width_cm: Optional[float] = Field(default=None, gt=0)
+    package_height_cm: Optional[float] = Field(default=None, gt=0)
     inspector_notes: Optional[str] = None
     overrides: list[DeclarationOverrideItem] = []
 
@@ -110,6 +110,7 @@ def _serialize_inspection(session: Session, insp: Inspection) -> dict:
                 "extracted_value": r.extracted_value,
                 "verified_value": r.verified_value,
                 "source_panel": r.source_panel,
+                "source_image_id": r.source_image_id,
                 "bbox": bbox,
                 "estimated_font_mm": r.estimated_font_mm,
                 "relative_font_pct": r.relative_font_pct,
@@ -169,6 +170,10 @@ def _run_pipeline_and_persist(
 
     for idx, (fname, panel_type, raw_bytes, is_thumb) in enumerate(image_items):
         if panel_type == "evidence":
+            try:
+                preprocess_image(raw_bytes)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid evidence image '{fname}': {exc}")
             preprocessed_records.append((fname, panel_type, raw_bytes, is_thumb, None, None))
             continue
         try:
@@ -188,6 +193,7 @@ def _run_pipeline_and_persist(
                 contrast_score=prep.contrast_score,
                 ocr_boxes=ocr_res.boxes,
                 is_web_thumbnail=thumb_flag,
+                image_id=idx,
             )
         )
         preprocessed_records.append((fname, panel_type, raw_bytes, thumb_flag, prep, ocr_res))
@@ -221,6 +227,7 @@ def _run_pipeline_and_persist(
     session.commit()
     session.refresh(insp)
 
+    idx_to_img_id: dict[int, int] = {}
     for idx, (fname, panel_type, raw_bytes, _is_thumb, prep, ocr_res) in enumerate(preprocessed_records):
         safe_name = f"{idx}_{uuid4().hex[:8]}.png"
         orig_key = storage.save_bytes(f"inspections/{insp.id}/{safe_name}", raw_bytes, "image/png")
@@ -242,9 +249,9 @@ def _run_pipeline_and_persist(
                 "severity": r.severity,
             }
             for r in summary.results
-            if r.bbox and r.source_panel == panel_type
+            if r.bbox and r.source_image_id == idx
         ]
-        # Fallback: also draw raw OCR boxes if rule boxes didn't map directly to this panel
+        # Fallback: also draw raw OCR boxes if rule boxes didn't map directly to this image
         if not ann_boxes and ocr_res.boxes:
             ann_boxes = [
                 {"bbox": list(b.bbox), "label": b.text[:24], "severity": "pass"}
@@ -257,23 +264,26 @@ def _run_pipeline_and_persist(
             [{"text": b.text, "bbox": list(b.bbox), "confidence": b.confidence, "script": b.script} for b in ocr_res.boxes]
         )
 
-        session.add(
-            InspectionImage(
-                inspection_id=insp.id,
-                panel_type=panel_type,
-                file_path=orig_key,
-                annotated_path=ann_key,
-                detected_languages_json=json.dumps(ocr_res.detected_languages),
-                pdp_pixel_height=prep.pdp_pixel_height,
-                image_width=prep.width,
-                image_height=prep.height,
-                blur_score=prep.blur_score,
-                contrast_score=prep.contrast_score,
-                ocr_raw_json=raw_json,
-            )
+        img_row = InspectionImage(
+            inspection_id=insp.id,
+            panel_type=panel_type,
+            file_path=orig_key,
+            annotated_path=ann_key,
+            detected_languages_json=json.dumps(ocr_res.detected_languages),
+            pdp_pixel_height=prep.pdp_pixel_height,
+            image_width=prep.width,
+            image_height=prep.height,
+            blur_score=prep.blur_score,
+            contrast_score=prep.contrast_score,
+            ocr_raw_json=raw_json,
         )
+        session.add(img_row)
+        session.flush()
+        if img_row.id is not None:
+            idx_to_img_id[idx] = img_row.id
 
     for r in summary.results:
+        mapped_img_id = idx_to_img_id.get(r.source_image_id) if r.source_image_id is not None else None
         session.add(
             DeclarationResult(
                 inspection_id=insp.id,
@@ -283,6 +293,7 @@ def _run_pipeline_and_persist(
                 severity=r.severity,
                 extracted_value=r.extracted_value,
                 source_panel=r.source_panel,
+                source_image_id=mapped_img_id,
                 bbox_json=json.dumps(list(r.bbox)) if r.bbox else None,
                 estimated_font_mm=r.estimated_font_mm,
                 relative_font_pct=r.relative_font_pct,
@@ -312,6 +323,9 @@ async def scan_images(
 ):
     if not files:
         raise HTTPException(status_code=400, detail="At least one image file is required")
+
+    if (package_width_cm is not None and package_width_cm <= 0) or (package_height_cm is not None and package_height_cm <= 0):
+        raise HTTPException(status_code=400, detail="Package dimensions must be positive numbers")
 
     panels_parsed = [p.strip().lower() for p in panel_types.split(",") if p.strip()]
     items: list[tuple[str, str, bytes, bool]] = []
@@ -416,10 +430,17 @@ async def scan_hybrid(
         if raw:
             items.append((f.filename or f"screen_{idx}.png", "pdp" if idx == 0 else "screenshot", raw, False))
 
+    if not items and not pasted_text.strip():
+        raise HTTPException(status_code=400, detail="Provide at least one non-empty screenshot or pasted listing text")
+
     listing_fields: dict[str, str] = {}
     for idx, line in enumerate(pasted_text.splitlines()):
         clean = line.strip()
-        if clean:
+        if not clean:
+            continue
+        if MRP_KEYWORD_RE.search(clean) and PRICE_AMOUNT_RE.search(clean) and "mrp" not in listing_fields:
+            listing_fields["mrp"] = clean
+        else:
             listing_fields[f"line_{idx + 1}"] = clean
 
     insp = _run_pipeline_and_persist(
@@ -508,6 +529,11 @@ def verify_inspection(
         row.is_manually_overridden = True
         session.add(row)
 
+    images = session.exec(select(InspectionImage).where(InspectionImage.inspection_id == insp.id)).all()
+    non_ev_images = [img for img in images if img.panel_type != "evidence"]
+    rule_configs = session.exec(select(RuleConfig)).all()
+    settings_row = session.exec(select(SystemSettings)).first() or SystemSettings()
+
     # Re-evaluate calibrated mm height for R-07 if dimensions were entered and R-07 wasn't manually overridden
     r07 = res_map.get("R-07")
     if (
@@ -520,28 +546,36 @@ def verify_inspection(
         mm_est = round((r07.relative_font_pct / 100.0) * (insp.package_height_cm * 10.0), 2)
         req_mm = schedule_ii_min_font_mm(insp.package_width_cm * insp.package_height_cm)
         r07.estimated_font_mm = mm_est
+        blur_low = any(img.blur_score < settings_row.min_blur_variance for img in non_ev_images)
+        contrast_low = any(img.contrast_score < settings_row.min_contrast_score for img in non_ev_images)
         if mm_est < req_mm:
             r07.status = "fail"
             r07.severity = "critical"
             r07.message = f"Calibrated height ({mm_est} mm) is below Schedule II minimum ({req_mm} mm)."
+        elif blur_low or contrast_low:
+            r07.status = "warning"
+            r07.severity = "warning"
+            r07.message = "Font height meets Schedule II, but image blur or contrast is below threshold."
         else:
             r07.status = "pass"
             r07.severity = "pass"
             r07.message = f"Calibrated height ({mm_est} mm >= {req_mm} mm) passes."
         session.add(r07)
 
-    images = session.exec(select(InspectionImage).where(InspectionImage.inspection_id == insp.id)).all()
     confs = []
-    for img in images:
+    for img in non_ev_images:
         try:
             for item in json.loads(img.ocr_raw_json or "[]"):
                 confs.append(float(item.get("confidence", 0.0)))
         except Exception:
             pass
-    avg_conf = (sum(confs) / len(confs)) if confs else 0.90
+    if confs:
+        avg_conf = sum(confs) / len(confs)
+    elif non_ev_images:
+        avg_conf = 0.0
+    else:
+        avg_conf = 0.90
 
-    rule_configs = session.exec(select(RuleConfig)).all()
-    settings_row = session.exec(select(SystemSettings)).first() or SystemSettings()
     score, overall_status = recompute_from_declarations(results, rule_configs, avg_conf, settings_row)
 
     insp.compliance_score = score
@@ -560,6 +594,8 @@ def _filter_inspections(
     source_type: Optional[str] = None,
     rule_code: Optional[str] = None,
     language: Optional[str] = None,
+    date_from: Optional[date] = None,
+    date_to: Optional[date] = None,
     mine_only: bool = False,
 ) -> list[Inspection]:
     stmt = select(Inspection).order_by(Inspection.created_at.desc())
@@ -575,6 +611,11 @@ def _filter_inspections(
     q_lower = q.strip().lower() if q else None
 
     for insp in rows:
+        insp_date = insp.created_at.date()
+        if date_from and insp_date < date_from:
+            continue
+        if date_to and insp_date > date_to:
+            continue
         if q_lower:
             hay = f"{insp.reference_code} {insp.product_name} {insp.brand or ''} {insp.category}".lower()
             if q_lower not in hay:
@@ -605,11 +646,15 @@ def export_csv(
     source_type: Optional[str] = Query(None),
     rule_code: Optional[str] = Query(None),
     language: Optional[str] = Query(None),
+    date_from: Optional[date] = Query(None),
+    date_to: Optional[date] = Query(None),
     mine_only: bool = Query(False),
     current_user: User = Depends(get_current_user),
     session: Session = Depends(get_session),
 ):
-    rows = _filter_inspections(session, current_user, q, status_filter, source_type, rule_code, language, mine_only)
+    rows = _filter_inspections(
+        session, current_user, q, status_filter, source_type, rule_code, language, date_from, date_to, mine_only
+    )
     bundle = []
     for insp in rows:
         res = session.exec(select(DeclarationResult).where(DeclarationResult.inspection_id == insp.id)).all()
@@ -631,13 +676,17 @@ def list_inspections(
     source_type: Optional[str] = Query(None),
     rule_code: Optional[str] = Query(None),
     language: Optional[str] = Query(None),
+    date_from: Optional[date] = Query(None),
+    date_to: Optional[date] = Query(None),
     mine_only: bool = Query(False),
     page: int = Query(1, ge=1),
     limit: int = Query(20, ge=1, le=100),
     current_user: User = Depends(get_current_user),
     session: Session = Depends(get_session),
 ):
-    matched = _filter_inspections(session, current_user, q, status_filter, source_type, rule_code, language, mine_only)
+    matched = _filter_inspections(
+        session, current_user, q, status_filter, source_type, rule_code, language, date_from, date_to, mine_only
+    )
     total = len(matched)
     start = (page - 1) * limit
     page_rows = matched[start : start + limit]

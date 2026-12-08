@@ -72,3 +72,45 @@ def test_ocr_manager_lru_eviction_and_multilingual_routing(tmp_path):
     assert res_empty.boxes == []
     assert res_empty.avg_confidence == 0.0
     assert res_empty.full_text == ""
+
+
+def test_ocr_manager_offline_and_mixed_script_fallback(tmp_path):
+    from app.ocr.engine import EasyOCRProvider, OCRManager
+    from app.ocr.types import OCRBox
+    import inspect
+
+    # Ensure EasyOCRProvider defaults to download_enabled=False at runtime (offline-safe)
+    src = inspect.getsource(EasyOCRProvider.__init__)
+    assert "download_enabled=False" in src
+
+    # When 'en' pass on a non-blank label returns empty/low-confidence, manager probes cached scripts
+    class WeakDetector:
+        def detect_scripts(self, image_bgr: np.ndarray) -> list[str]:
+            return ["en"]
+
+    calls: list[str] = []
+
+    class MixedProvider:
+        def __init__(self, lang: str):
+            self.lang = lang
+
+        def run(self, image_bgr: np.ndarray) -> list[OCRBox]:
+            calls.append(self.lang)
+            if self.lang == "en":
+                return []
+            if self.lang == "hi":
+                return [OCRBox("निर्माता: हिमालय 110001", (5, 5, 100, 20), 0.91, "hi")]
+            return []
+
+    mgr = OCRManager(
+        cache_dir=tmp_path,
+        max_cached_models=2,
+        provider_factory=lambda lang, _c: MixedProvider(lang),
+        script_detector=WeakDetector(),
+    )
+    non_blank = np.full((100, 100, 3), 200, dtype=np.uint8)
+    non_blank[20:40, 20:80] = 20
+    res = mgr.extract(non_blank)
+    assert "hi" in res.detected_languages
+    assert "हिमालय" in res.full_text
+
